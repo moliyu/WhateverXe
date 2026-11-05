@@ -80,6 +80,7 @@
 #include "kern_tgl_hang_select.hpp"
 #include "kern_tgl_recovery.hpp"
 #include "kern_tgl_aux_call.hpp"
+#include "kern_adls_hdmi_limit.hpp"
 
 #include <Headers/kern_api.hpp>
 #include <Headers/kern_cpu.hpp>
@@ -13152,6 +13153,7 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
     }
     adlsClockReady=ready;
     IORegistryEntry::getRegistryRoot()->setProperty("ADLSClockReady",ready);
+    processADLSHDMILimit(patcher,index,address,size);
     const char *pg="__ZN19AppleIntelPowerWell21hwSetPowerWellStatePGEbj";
     const auto pgfn=patcher.solveSymbol<mach_vm_address_t>(index,pg,address,size);
     const uint8_t pgentry[]={0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53};
@@ -13176,6 +13178,33 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 		return false;
 	}
 	return false;
+}
+
+// Isolated, opt-in mode-admission experiment. Do not make this part of the
+// required display contract: rejecting the experiment must preserve 4K30.
+void XE::processADLSHDMILimit(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+    auto root=IORegistryEntry::getRegistryRoot();
+    const bool requested=checkKernelArgument("-wex-hdmi-clock600");
+    root->setProperty("WEXHDMIClock600Requested",requested);
+    bool ready=false;
+    uint32_t status=0; // disabled, unsupported platform/clock, donor mismatch, write failure, installed
+    if(requested) {
+        status=1;
+        if(adlsDisplaySelected && adlsClockReady && currentFramebuffer && currentFramebuffer->loadIndex==index) {
+            const auto fn=patcher.solveSymbol<mach_vm_address_t>(index,ADLSHDMILimit::Symbol,address,size);
+            patcher.clearError();
+            status=2;
+            if(fn>=address && ADLSHDMILimit::matches(reinterpret_cast<const uint8_t *>(address),size,fn-address)) {
+                KernelPatcher::LookupPatch patch {currentFramebuffer,ADLSHDMILimit::Find,ADLSHDMILimit::Replace,sizeof(ADLSHDMILimit::Find),1};
+                auto site=reinterpret_cast<uint8_t *>(address+ADLSHDMILimit::Site);
+                patcher.applyLookupPatch(&patch,site,sizeof(ADLSHDMILimit::Find)+1);
+                ready=!memcmp(site,ADLSHDMILimit::Replace,sizeof(ADLSHDMILimit::Replace));
+                patcher.clearError();status=ready?4:3;
+            }
+        }
+    }
+    root->setProperty("WEXHDMIClock600Ready",ready);
+    root->setProperty("WEXHDMIClock600Status",status,32);
 }
 
 // Display13 panel operations use its own physical PG bridge. No display owner
