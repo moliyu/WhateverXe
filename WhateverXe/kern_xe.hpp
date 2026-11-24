@@ -29,6 +29,7 @@
 #include "kern_xelp_sst_program.hpp"
 #include "kern_vbt.hpp"
 #include "kern_alderlake_s.hpp"
+#include "kern_adls_hdmi_limit.hpp"
 #include "kern_xelp_panel_pwm.hpp"
 #include "kern_xelp_donor.hpp"
 #include "kern_xelp_display_contract.hpp"
@@ -122,6 +123,7 @@ private:
     bool tglGT2Detected {},tglGT2Ready {};
     XELP::GTResources tglGT2Resources;
     bool mobilePrimaryVCS2 {};
+    void processADLSHDMILimit(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size);
     bool adlsDisplaySelected {},adlsDisplayHooksReady {};
     bool adlsPortInitReady {},tglHPDHookReady {};
     bool adlsPLLTableReady {},adlsClockReady {},adlsPowerReady {},adlsPanelPWMReady {};

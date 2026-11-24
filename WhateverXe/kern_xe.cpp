@@ -122,6 +122,11 @@ void endTGLBootMode(void *path) {
 #include "kern_tgl_push_wait.hpp"
 #include <kern/sched_prim.h>
 #include "kern_tgl_reset_poll.hpp"
+#include "kern_tgl_gpurec.hpp"
+
+namespace {
+bool tglInstallGpuRec(KernelPatcher &,size_t,mach_vm_address_t,size_t);
+}
 #include "kern_tgl_aux_call.hpp"
 #include "kern_xelp_video_irq.hpp"
 
@@ -13156,6 +13161,11 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			}
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoverySinglePassRequested",recoveryRequested);
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoverySinglePassReady",recoveryRequested && recoveryOK);
+			if(checkKernelArgument("-wex-tgl-gpurec")) {
+				if(!(recoveryRequested && recoveryOK && hostOK && !adlnDetected &&
+				     tglInstallGpuRec(patcher,index,address,size)))
+					IORegistryEntry::getRegistryRoot()->setProperty("TGLGpuRecReady",false);
+			}
 			// These resource checks also precede probe/start. Include them in
 			// admission reporting so an installed patch set cannot hide an
 			// accelerator rejected before either native lifecycle callback.
@@ -14450,6 +14460,7 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
     }
     adlsClockReady=ready;
     IORegistryEntry::getRegistryRoot()->setProperty("ADLSClockReady",ready);
+    processADLSHDMILimit(patcher,index,address,size);
     const char *pg="__ZN19AppleIntelPowerWell21hwSetPowerWellStatePGEbj";
     const auto pgfn=patcher.solveSymbol<mach_vm_address_t>(index,pg,address,size);
     const uint8_t pgentry[]={0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53};
@@ -14474,6 +14485,32 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 		return false;
 	}
 	return false;
+}
+
+// Opt-in HDMI mode admission; exact donor guards preserve native fallback.
+void XE::processADLSHDMILimit(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+    auto root=IORegistryEntry::getRegistryRoot();
+    const bool requested=checkKernelArgument("-wex-hdmi-clock600");
+    root->setProperty("WEXHDMIClock600Requested",requested);
+    bool ready=false;
+    uint32_t status=0;
+    if(requested) {
+        status=1;
+        if(adlsDisplaySelected && adlsClockReady && currentFramebuffer && currentFramebuffer->loadIndex==index) {
+            const auto fn=patcher.solveSymbol<mach_vm_address_t>(index,ADLSHDMILimit::Symbol,address,size);
+            patcher.clearError();
+            status=2;
+            if(fn>=address && ADLSHDMILimit::matches(reinterpret_cast<const uint8_t *>(address),size,fn-address)) {
+                KernelPatcher::LookupPatch patch {currentFramebuffer,ADLSHDMILimit::Find,ADLSHDMILimit::Replace,sizeof(ADLSHDMILimit::Find),1};
+                auto site=reinterpret_cast<uint8_t *>(address+ADLSHDMILimit::Site);
+                patcher.applyLookupPatch(&patch,site,sizeof(ADLSHDMILimit::Find)+1);
+                ready=!memcmp(site,ADLSHDMILimit::Replace,sizeof(ADLSHDMILimit::Replace));
+                patcher.clearError();status=ready?4:3;
+            }
+        }
+    }
+    root->setProperty("WEXHDMIClock600Ready",ready);
+    root->setProperty("WEXHDMIClock600Status",status,32);
 }
 
 // Display13 panel operations use its own physical PG bridge. No display owner
@@ -16240,6 +16277,8 @@ bool tglCSBSerialize(void *,void *,OSSerialize *serializer) {
  auto data=OSData::withBytes(values,sizeof(values));if (!data) return false;
  const bool ok=data->serialize(serializer);data->release();return ok;
 }
+
+#include "kern_tgl_gpurec_runtime.inc"
 }
 
 bool XE::installTGLCSB12(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
@@ -16343,6 +16382,7 @@ bool XE::wrapTGLCSBInit(void *streamer,void *owner,void *loop,void *scheduler,un
 }
 void XE::wrapTGLCSBWake(void *streamer) { tglCSBInitialize(streamer); }
 void XE::wrapTGLCSBReset(void *streamer) {
+ tglGpuRecBeforeReplay();
  tglCSBInitialize(streamer);
  FunctionCast(wrapTGLCSBReset,callbackXE->orgTGLCSBReset)(streamer);
 }
