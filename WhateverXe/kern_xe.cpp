@@ -123,6 +123,7 @@ void endTGLBootMode(void *path) {
 #include <kern/sched_prim.h>
 #include "kern_tgl_reset_poll.hpp"
 #include "kern_tgl_gpurec.hpp"
+#include "kern_tgl_rcs_replay_trace.hpp"
 
 namespace {
 bool tglInstallGpuRec(KernelPatcher &,size_t,mach_vm_address_t,size_t);
@@ -16281,6 +16282,8 @@ bool tglCSBSerialize(void *,void *,OSSerialize *serializer) {
 #include "kern_tgl_gpurec_runtime.inc"
 }
 
+#include "kern_tgl_rcs_replay_trace_runtime.inc"
+
 bool XE::installTGLCSB12(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
  KernelPatcher::RouteRequest routes[] {
   {"__ZN26IGHardwareCommandStreamer54initEP22IOGraphicsAccelerator2P10IOWorkLoopP12IGScheduler510IGHwCsType",wrapTGLCSBInit,orgTGLCSBInit},
@@ -16362,7 +16365,10 @@ bool XE::installTGLCSB12(KernelPatcher &patcher,size_t index,mach_vm_address_t a
   auto modes=OSSerializer::forTarget(nullptr,tglCSBModeSerialize);
   if (modes) {root->setProperty("TGLCSBModeAtInit",modes);modes->release();}
  }
- tglCSB12Enabled=ok;patcher.clearError();return ok;
+ tglCSB12Enabled=ok;
+ patcher.clearError();
+ installTGLRCSReplayTrace(patcher,index,address,size,ok && adlsDisplaySelected && xeProfile.identity==0x46808086);
+ return ok;
 }
 
 bool XE::wrapTGLCSBInit(void *streamer,void *owner,void *loop,void *scheduler,unsigned engine) {
@@ -16382,9 +16388,11 @@ bool XE::wrapTGLCSBInit(void *streamer,void *owner,void *loop,void *scheduler,un
 }
 void XE::wrapTGLCSBWake(void *streamer) { tglCSBInitialize(streamer); }
 void XE::wrapTGLCSBReset(void *streamer) {
- tglGpuRecBeforeReplay();
- tglCSBInitialize(streamer);
- FunctionCast(wrapTGLCSBReset,callbackXE->orgTGLCSBReset)(streamer);
+ rcsTraceReset(streamer,[&] {
+  tglGpuRecBeforeReplay();
+  tglCSBInitialize(streamer);
+  FunctionCast(wrapTGLCSBReset,callbackXE->orgTGLCSBReset)(streamer);
+ });
 }
 void XE::wrapTGLCSBProcess(void *streamer,uint32_t flags) {
  TGLCSBIO io(streamer,flags);auto &engine=tglCSBEngines[io.engine];
@@ -17167,6 +17175,7 @@ static bool tglRPCSPowerSerialize(void *,void *,OSSerialize *serializer) {
 }
 
 void XE::wrapTGLHostSubmit(void *streamer,uint32_t flags) {
+ auto *replayTrace=rcsTraceSubmit(streamer,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
  if (callbackXE->adlnDetected) {
   auto owner=*reinterpret_cast<void **>(static_cast<uint8_t *>(streamer)+0x10);
   if (!adlnNativeIRQPrerequisites(owner,true))
@@ -17313,6 +17322,10 @@ void XE::wrapTGLHostSubmit(void *streamer,uint32_t flags) {
  } else if(tglSameTailEnabled && streamer==tglCSBEngines[0].streamer)tglSameTailState.previous={};
  if(renderWakeOwner)tglSubmitHistoryRecord(renderWakeOwner,streamer,n,0);
  FunctionCast(wrapTGLHostSubmit,callbackXE->orgTGLHostSubmit)(streamer,flags);
+ if(replayTrace) {
+  ++replayTrace->submitReturned;
+  SYSLOG("igfx","rcs-replay submit-return reset=%u",tglRCSResets.id(*replayTrace));
+ }
  if(renderWakeOwner)tglSubmitHistoryRecord(renderWakeOwner,streamer,n,1);
  adlnQueueTraceSubmitFinish(queueTraceMask,renderWakeOwner);
  if(executionSlot!=UINT32_MAX) {

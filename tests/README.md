@@ -169,6 +169,12 @@ MMIO acknowledgement, time/forcewake and the scheduler replay leaf are models;
 this does not establish electrical reset or GPU progress.
 
 `tgl_recovery_native` takes `--accelerator` and `--ioaccel`.
+`tgl_rcs_replay_trace` runs the production observation wrappers with modeled
+native calls. It checks default-off and partial-route passthrough, timeout
+correlation, active and queued replay, foreign-engine rejection and timeouts
+that exhaust their diagnostic quota. `tgl_rcs_replay_trace_native` takes
+`--accelerator` and additionally verifies the byte guards against that image.
+Neither mode executes the Apple driver or measures kernel log persistence.
 The accepted Big Sur through Tahoe originals execute eventTimeout, FIFO restart,
 diagnosis selection, native stamp resubmission, stamp comparison/deduplication,
 fence notifier/list retirement, the real BlockFence client payload callback and
