@@ -1,4 +1,4 @@
-// Exact TGL donor layout, with single-pass reset and bounded BCS completion.
+// Exact TGL donor layout, with single-pass reset and bounded RCS/BCS completion.
 // The caller must qualify the binary and select host scheduler 5 first.
 #ifndef kern_tgl_recovery_hpp
 #define kern_tgl_recovery_hpp
@@ -23,9 +23,9 @@ struct Result {
 	uint32_t targetStamp, observedStamp;
 };
 
-// Keep the ICL single-pass contract for a failed reset and non-BCS engines.
-// On successful Blit reset, replay the donor's bounded completion sequence:
-// resume, increment the affected event stamp, submit and wait once. A timeout
+// Keep the ICL single-pass contract for a failed reset and non-RCS/BCS engines.
+// On successful Render (0) or Blit (2) reset, replay the donor's bounded completion
+// sequence: resume, increment the affected event stamp, submit and wait once. A timeout
 // accounts a failure and returns; never retry under IOAccel's recovery locks.
 inline Result resetAndResume(void *channel,const StampOps &stamp) {
 	void *ring=field<void *>(channel,0x130);
@@ -36,7 +36,7 @@ inline Result resetAndResume(void *channel,const StampOps &stamp) {
 		affected ? field<uint32_t>(affected,0x17C) : 0,0,false,0,StampStatus::NotRun,0,0};
 	using Reset=bool (*)(void *,void *);
 	result.resetOK=field<Reset>(field<void *>(ring,0),0x168)(ring,context);
-	result.engine=field<uint8_t>(ring,0x40); // Donor's Blit ring type is 2.
+	result.engine=field<uint8_t>(ring,0x40); // Donor's Render ring type is 0, Blit ring type is 2.
 	if (affected) {
 		if (!result.resetOK) ++field<uint32_t>(affected,0x17C);
 		result.failuresAfter=field<uint32_t>(affected,0x17C);
@@ -46,7 +46,7 @@ inline Result resetAndResume(void *channel,const StampOps &stamp) {
 	void *scheduler=field<void *>(owner,0x1250); // ICL uses1280.
 	using Resume=void (*)(void *);
 	field<Resume>(field<void *>(scheduler,0),0x180)(scheduler);
-	if (result.resetOK && result.engine==2 && affected) {
+	if (result.resetOK && (result.engine==0 || result.engine==2) && affected) {
 		// Native resume can change owner state; reload exactly as the TGL caller.
 		owner=field<void *>(channel,0x18);
 		void *events=field<void *>(owner,0x380);

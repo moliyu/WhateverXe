@@ -62,7 +62,7 @@ int main() {
         field<decltype(&increment)>(eventsVT,0x1D8)=increment;
         field<uint32_t>(affected,0x20)=17;field<uint32_t>(affected,0x17C)=initial;
         initialFailures=initial;nativeOK=ok;replaceScheduler=replaceOwner=replace;timeout=expired;
-        expectStamp=engine==2 && ok && present;
+        expectStamp=(engine==0 || engine==2) && ok && present;
         resets=resumes=stage=tglRecoveryCalls=tglRecoveryReturns=0;ticks=0;
         std::memset(tglRecoveryRecords,0,sizeof(tglRecoveryRecords));
         XE::wrapTGLRecovery(channel);
@@ -79,5 +79,5 @@ int main() {
         assert(field<uint32_t>(affected,0x17C)==failed && field<uint32_t>(channel,0x17C)==0);
         assert(field<uint32_t>(affected,0x178)==(expectStamp ? 0x12345U : 0xABCDEFU));
     }
-    puts("BCS single-pass recovery: native ordering, bounded wait, failure accounting and real wrapper records");
+    puts("RCS/BCS single-pass recovery: native ordering, bounded wait, failure accounting and real wrapper records");
 }
