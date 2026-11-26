@@ -123,6 +123,7 @@ void endTGLBootMode(void *path) {
 #include <kern/sched_prim.h>
 #include "kern_tgl_reset_poll.hpp"
 #include "kern_tgl_gpurec.hpp"
+#include "kern_tgl_noccs_policy.hpp"
 #include "kern_tgl_rcs_replay_trace.hpp"
 
 namespace {
@@ -13167,6 +13168,28 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 				     tglInstallGpuRec(patcher,index,address,size)))
 					IORegistryEntry::getRegistryRoot()->setProperty("TGLGpuRecReady",false);
 			}
+			const bool noCCSRequested = checkKernelArgument("-wex-noccs");
+			bool noCCSReady = false;
+			if (noCCSRequested) {
+				const auto popAccel = patcher.solveSymbol<mach_vm_address_t>(
+					index, "__ZN16IntelAccelerator19populateAccelConfigEP13IOAccelConfig", address, size);
+				patcher.clearError();
+				size_t targetOffset = 0;
+				if (popAccel >= address &&
+				    TGLNoCCS::qualify(reinterpret_cast<const uint8_t *>(address), size,
+				                      static_cast<size_t>(popAccel - address), targetOffset)) {
+					auto site = reinterpret_cast<uint8_t *>(address + targetOffset);
+					KernelPatcher::LookupPatch patch {
+						currentGraphics, TGLNoCCS::KeyFind, TGLNoCCS::KeyReplace, TGLNoCCS::KeySize, 1
+					};
+					patcher.applyLookupPatch(&patch, site, TGLNoCCS::KeySize + 1);
+					noCCSReady = patcher.getError() == KernelPatcher::Error::NoError &&
+					             memcmp(site, TGLNoCCS::KeyReplace, TGLNoCCS::KeySize) == 0;
+					patcher.clearError();
+				}
+			}
+			IORegistryEntry::getRegistryRoot()->setProperty("TGLNoCCSRequested", noCCSRequested);
+			IORegistryEntry::getRegistryRoot()->setProperty("TGLNoCCSReady", noCCSReady);
 			// These resource checks also precede probe/start. Include them in
 			// admission reporting so an installed patch set cannot hide an
 			// accelerator rejected before either native lifecycle callback.
