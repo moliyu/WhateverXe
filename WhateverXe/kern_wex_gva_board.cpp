@@ -1,6 +1,6 @@
-// Opt-in (-wex-gva-imac20) board-id filter scoped exclusively to Apple's
-// VideoToolbox XPC decoder/encoder services so MacPro7,1 hosts retain native
-// SMBIOS/AGDP/wake behavior while AppleGVA admits Intel UHD hardware decode/encode.
+// Opt-in (-wex-gva-imac20 / -wex-gva-imac20-dec) board-id filter scoped exclusively
+// to Apple's VideoToolbox XPC services so MacPro7,1 hosts retain native SMBIOS/AGDP/wake
+// behavior while AppleGVA admits Intel UHD hardware decode (and optionally encode).
 #include "kern_wex_gva_board.hpp"
 #include "kern_wex_gva_board_policy.hpp"
 #include <Headers/kern_api.hpp>
@@ -18,6 +18,7 @@ void *(*currentProcess)() {};
 const char *(*signingIdentity)(void *) {};
 int (*platformBinary)(void *) {};
 int (*signatureValid)(void *) {};
+WexGvaBoardPolicy::Mode activeMode {WexGvaBoardPolicy::Mode::Disabled};
 bool ready {};
 volatile SInt32 hits[2] {};
 
@@ -40,7 +41,7 @@ OSObject *wrapCopyProperty(const IORegistryEntry *that, const char *aKey) {
 	char name[33] {};
 	proc_selfname(name, sizeof(name));
 	const auto service = WexGvaBoardPolicy::serviceForName(name);
-	if (service == WexGvaBoardPolicy::Service::None)
+	if (!WexGvaBoardPolicy::serviceEnabledForMode(activeMode, service))
 		return originalCopyProperty(that, aKey);
 
 	void *proc = currentProcess();
@@ -66,8 +67,15 @@ OSObject *wrapCopyProperty(const IORegistryEntry *that, const char *aKey) {
 
 void WexGvaBoard::processKernel(KernelPatcher &patcher) {
 	auto *root = IORegistryEntry::getRegistryRoot();
-	const bool requested = checkKernelArgument("-wex-gva-imac20");
-	if (root) root->setProperty("WEXGVABoardSpoofRequested", requested);
+	const bool fullArg = checkKernelArgument("-wex-gva-imac20");
+	const bool decOnlyArg = checkKernelArgument("-wex-gva-imac20-dec");
+	activeMode = WexGvaBoardPolicy::resolveMode(fullArg, decOnlyArg);
+	const bool requested = activeMode != WexGvaBoardPolicy::Mode::Disabled;
+	if (root) {
+		root->setProperty("WEXGVABoardSpoofRequested", requested);
+		if (requested)
+			root->setProperty("WEXGVABoardSpoofMode", WexGvaBoardPolicy::modeName(activeMode));
+	}
 	if (!requested) return;
 
 	currentProcess = reinterpret_cast<decltype(currentProcess)>(
@@ -113,5 +121,6 @@ void WexGvaBoard::processKernel(KernelPatcher &patcher) {
 			}
 		}
 	}
-	SYSLOG("wex", "GVA VideoToolbox XPC board filter ready=%d", ready);
+	SYSLOG("wex", "GVA VideoToolbox XPC board filter mode=%s ready=%d",
+	       WexGvaBoardPolicy::modeName(activeMode), ready);
 }

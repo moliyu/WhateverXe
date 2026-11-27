@@ -5,6 +5,25 @@
 int main() {
 	using namespace WexGvaBoardPolicy;
 
+	// Mode resolution and service gating (-wex-gva-imac20 vs -wex-gva-imac20-dec)
+	assert(resolveMode(false, false) == Mode::Disabled);
+	assert(resolveMode(true, false) == Mode::DecoderAndEncoder);
+	assert(resolveMode(false, true) == Mode::DecoderOnly);
+	assert(resolveMode(true, true) == Mode::DecoderOnly);
+
+	assert(!serviceEnabledForMode(Mode::Disabled, Service::Decoder));
+	assert(!serviceEnabledForMode(Mode::Disabled, Service::Encoder));
+	assert(!serviceEnabledForMode(Mode::Disabled, Service::None));
+	assert(serviceEnabledForMode(Mode::DecoderOnly, Service::Decoder));
+	assert(!serviceEnabledForMode(Mode::DecoderOnly, Service::Encoder));
+	assert(!serviceEnabledForMode(Mode::DecoderOnly, Service::None));
+	assert(serviceEnabledForMode(Mode::DecoderAndEncoder, Service::Decoder));
+	assert(serviceEnabledForMode(Mode::DecoderAndEncoder, Service::Encoder));
+	assert(!serviceEnabledForMode(Mode::DecoderAndEncoder, Service::None));
+	assert(strcmp(modeName(Mode::Disabled), "disabled") == 0);
+	assert(strcmp(modeName(Mode::DecoderOnly), "decoder-only") == 0);
+	assert(strcmp(modeName(Mode::DecoderAndEncoder), "decoder+encoder") == 0);
+
 	// Key matching
 	assert(isBoardIdKey("board-id"));
 	assert(!isBoardIdKey(nullptr));
