@@ -123,11 +123,15 @@ void endTGLBootMode(void *path) {
 #include <kern/sched_prim.h>
 #include "kern_tgl_reset_poll.hpp"
 #include "kern_tgl_gpurec.hpp"
+#include "kern_tgl_hangwake_policy.hpp"
 #include "kern_tgl_noccs_policy.hpp"
+#include "kern_tgl_orphan_stamp.hpp"
 #include "kern_tgl_rcs_replay_trace.hpp"
 
 namespace {
 bool tglInstallGpuRec(KernelPatcher &,size_t,mach_vm_address_t,size_t);
+void tglInstallHangWakeBalance(KernelPatcher &,size_t,mach_vm_address_t,size_t);
+void tglInstallOrphanStamp(KernelPatcher &,size_t,mach_vm_address_t,size_t);
 }
 #include "kern_tgl_aux_call.hpp"
 #include "kern_xelp_video_irq.hpp"
@@ -13190,6 +13194,8 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			}
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLNoCCSRequested", noCCSRequested);
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLNoCCSReady", noCCSReady);
+			tglInstallHangWakeBalance(patcher, index, address, size);
+			tglInstallOrphanStamp(patcher, index, address, size);
 			// These resource checks also precede probe/start. Include them in
 			// admission reporting so an installed patch set cannot hide an
 			// accelerator rejected before either native lifecycle callback.
@@ -16307,6 +16313,237 @@ bool tglCSBSerialize(void *,void *,OSSerialize *serializer) {
 
 #include "kern_tgl_rcs_replay_trace_runtime.inc"
 
+namespace {
+// Hang-report forcewake balance (-wex-tgl-hangwake).
+// IntelAccelerator::gatherKeyRingData(type == 1) jumps to the common exit
+// (0x2E431: SafeForceWake(false, 4)) without acquiring the GT forcewake first.
+uintptr_t tglHangWakeOriginal {};
+using TGLSafeForceWake = void (*)(void *, bool, uint32_t);
+TGLSafeForceWake tglHangWakeGet {};
+uint32_t tglHangWakeCounts[2] {}; // [0]=calls, [1]=type-1 balanced
+
+bool tglHangWakeGather(void *accel, uint32_t type) {
+	__atomic_fetch_add(&tglHangWakeCounts[0], 1, __ATOMIC_RELAXED);
+	if (TGLHangWake::shouldBalance(type) && accel && tglHangWakeGet) {
+		tglHangWakeGet(accel, true, TGLHangWake::ForceWakeMaskGT);
+		__atomic_fetch_add(&tglHangWakeCounts[1], 1, __ATOMIC_RELAXED);
+	}
+	return FunctionCast(tglHangWakeGather, tglHangWakeOriginal)(accel, type);
+}
+
+bool tglHangWakeSerialize(void *, void *, OSSerialize *serializer) {
+	uint32_t out[3] {
+		1,
+		__atomic_load_n(&tglHangWakeCounts[0], __ATOMIC_RELAXED),
+		__atomic_load_n(&tglHangWakeCounts[1], __ATOMIC_RELAXED)
+	};
+	auto data = OSData::withBytes(out, sizeof(out));
+	if (!data) return false;
+	const bool ok = data->serialize(serializer);
+	data->release();
+	return ok;
+}
+
+void tglInstallHangWakeBalance(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+	auto root = IORegistryEntry::getRegistryRoot();
+	const bool requested = checkKernelArgument("-wex-tgl-hangwake");
+	root->setProperty("TGLHangWakeBalanceRequested", requested);
+	if (!requested) {
+		root->setProperty("TGLHangWakeBalanceReady", false);
+		return;
+	}
+	const char *symbol = "__ZN16IntelAccelerator17gatherKeyRingDataE10IGHwCsType";
+	const auto fn = patcher.solveSymbol<mach_vm_address_t>(index, symbol, address, size);
+	patcher.clearError();
+	const auto wake = patcher.solveSymbol<mach_vm_address_t>(index, "__ZN16IntelAccelerator13SafeForceWakeEbj", address, size);
+	patcher.clearError();
+	bool ready = fn >= address && wake >= address &&
+		TGLHangWake::qualify(reinterpret_cast<const uint8_t *>(address), size,
+		                     static_cast<size_t>(fn - address), static_cast<size_t>(wake - address));
+	if (ready) {
+		tglHangWakeGet = reinterpret_cast<TGLSafeForceWake>(wake);
+		KernelPatcher::RouteRequest route(symbol, tglHangWakeGather, tglHangWakeOriginal);
+		ready = patcher.routeMultiple(index, &route, 1, address, size) && tglHangWakeOriginal;
+		patcher.clearError();
+		if (!ready) tglHangWakeGet = nullptr;
+	}
+	root->setProperty("TGLHangWakeBalanceReady", ready);
+	if (ready) if (auto live = OSSerializer::forTarget(nullptr, tglHangWakeSerialize)) {
+		root->setProperty("TGLHangWakeBalanceLive", live);
+		live->release();
+	}
+}
+
+// Live read-only RC6 + forcewake refcount/register readout (TGLRC6Live, schema 1).
+constexpr uint32_t tglRC6WakeRegs[8] {0xA188, 0x130044, 0xA278, 0xD84, 0xA540, 0xD50, 0xA560, 0xD70};
+constexpr uint32_t tglRC6Regs[16] {
+	0xA090, 0xA094, 0xA09C, 0xA0A8, 0xA0AC, 0xA0B0, 0xA0B8, 0xA0C4,
+	0xA0C8, 0xA210, 0x8504, 0x138108, 0x1381B4, 0x130044, 0xA188, 0x2054
+};
+bool tglRC6Serialize(void *, void *, OSSerialize *serializer) {
+	uint32_t out[36] {1};
+	auto &e = tglCSBEngines[0];
+	if (e.streamer && e.hardwareReady && tglHost.barSize >= 0x140000) {
+		TGLCSBIO io(e.streamer, 0);
+		if (io.owner && io.bar) {
+			for (unsigned i = 0; i < 6; ++i)
+				out[4 + i] = *reinterpret_cast<volatile uint32_t *>(io.owner + 0x1290 + 4 * i);
+			for (unsigned i = 0; i < 8; ++i)
+				out[10 + i] = *reinterpret_cast<volatile uint32_t *>(io.bar + tglRC6WakeRegs[i]);
+			io.acquire();
+			out[18] = *reinterpret_cast<volatile uint32_t *>(io.bar + 0x2050);
+			out[19] = *reinterpret_cast<volatile uint32_t *>(io.bar + 0x1A050);
+			for (unsigned i = 0; i < 16; ++i)
+				out[20 + i] = *reinterpret_cast<volatile uint32_t *>(io.bar + tglRC6Regs[i]);
+			const uint64_t us = io.nowNs() / 1000;
+			out[2] = static_cast<uint32_t>(us);
+			out[3] = static_cast<uint32_t>(us >> 32);
+			out[1] = 1;
+		}
+	}
+	auto data = OSData::withBytes(out, sizeof(out));
+	if (!data) return false;
+	const bool ok = data->serialize(serializer);
+	data->release();
+	return ok;
+}
+
+// Orphaned-stamp retirement (-wex-tgl-orphanstamp).
+// Shares eventTimeout / encodeDebugInfo routes with TGLRCSReplayTrace when active.
+uintptr_t tglOrphanTimeoutOriginal {}, tglOrphanReasonOriginal {};
+uintptr_t tglOrphanCaptureThread {};
+uint32_t tglOrphanReason {};
+int tglOrphanLayout {}; // 0 unchecked, 1 known, -1 unknown
+bool tglOrphanProloguesVerified {};
+uint32_t tglOrphanRecord[TGLOrphanStamp::recordWords] {2};
+TGLOrphanStamp::Snapshot tglOrphanSnapshot {};
+
+void tglOrphanOnReason(void *, unsigned reason) {
+	if (__atomic_load_n(&tglOrphanCaptureThread, __ATOMIC_RELAXED) == reinterpret_cast<uintptr_t>(current_thread()))
+		tglOrphanReason = reason;
+}
+
+void tglOrphanReasonCapture(void *accelerator, uint32_t reason) {
+	tglOrphanOnReason(accelerator, reason);
+	FunctionCast(tglOrphanReasonCapture, tglOrphanReasonOriginal)(accelerator, reason);
+}
+
+bool tglOrphanLayoutKnown(void *machine) {
+	if (!tglOrphanLayout) {
+		auto vt = *reinterpret_cast<void *const *const *>(machine);
+		tglOrphanLayout = vt && TGLOrphanStamp::layoutKnown(
+			vt[TGLOrphanStamp::slotCheckGPUProgress],
+			vt[TGLOrphanStamp::slotSignalStamp],
+			vt[TGLOrphanStamp::slotDeviceTerminated]) ? 1 : -1;
+	}
+	return tglOrphanLayout > 0;
+}
+
+void tglOrphanNote(int index, uint32_t reason, TGLOrphanStamp::Outcome outcome, uint32_t returned, uint32_t submitted) {
+	auto &r = tglOrphanRecord;
+	__atomic_fetch_add(&r[11 + (reason < 7 ? reason : 7)], 1, __ATOMIC_RELAXED);
+	const uint32_t slot = __atomic_fetch_add(&r[20], 1, __ATOMIC_RELAXED) % TGLOrphanStamp::historyCapacity;
+	const auto i = static_cast<unsigned>(index);
+	uint32_t *h = &r[TGLOrphanStamp::historyBase + 4 * slot];
+	__atomic_store_n(&h[0], (i & 0xFF) | ((reason & 0xFF) << 8) | (static_cast<uint32_t>(outcome) << 16), __ATOMIC_RELAXED);
+	__atomic_store_n(&h[1], returned, __ATOMIC_RELAXED);
+	__atomic_store_n(&h[2], submitted, __ATOMIC_RELAXED);
+	__atomic_store_n(&h[3], i < TGLOrphanStamp::snapshotCapacity ? tglOrphanSnapshot.returned[i] : 0, __ATOMIC_RELAXED);
+}
+
+void *tglOrphanRunTimeout(void *machine, int index, void *(*callNative)(void *, int)) {
+	if (!TGLOrphanStamp::restartingIndex(machine, index))
+		return callNative(machine, index);
+	const auto self = reinterpret_cast<uintptr_t>(current_thread());
+	tglOrphanReason = UINT32_MAX;
+	__atomic_store_n(&tglOrphanCaptureThread, self, __ATOMIC_RELAXED);
+	void *channel = callNative(machine, index);
+	__atomic_store_n(&tglOrphanCaptureThread, 0, __ATOMIC_RELAXED);
+	const uint32_t reason = tglOrphanReason;
+	const bool layout = tglOrphanLayoutKnown(machine);
+	if (channel && TGLOrphanStamp::takeSnapshot(machine, layout, tglOrphanSnapshot))
+		__atomic_store_n(&tglOrphanRecord[19], tglOrphanSnapshot.generation, __ATOMIC_RELAXED);
+	const auto r = TGLOrphanStamp::retire(machine, index, channel, reason, layout, &tglOrphanSnapshot);
+	__atomic_fetch_add(&tglOrphanRecord[1 + static_cast<uint32_t>(r.outcome)], 1, __ATOMIC_RELAXED);
+	tglOrphanNote(index, reason, r.outcome, r.returned, r.submitted);
+	if (r.outcome == TGLOrphanStamp::Outcome::Retired) {
+		__atomic_store_n(&tglOrphanRecord[1 + TGLOrphanStamp::outcomes], static_cast<uint32_t>(index), __ATOMIC_RELAXED);
+		__atomic_store_n(&tglOrphanRecord[2 + TGLOrphanStamp::outcomes], r.submitted - r.returned, __ATOMIC_RELAXED);
+		auto vt = *reinterpret_cast<void *const *const *>(machine);
+		reinterpret_cast<void (*)(void *, int, uint32_t)>(vt[TGLOrphanStamp::slotSignalStamp])(machine, index, 0);
+		SYSLOG("igfx", "TGL retired orphaned stamp index %d reason %u (%u -> %u)", index, reason, r.returned, r.submitted);
+	}
+	return channel;
+}
+
+void *tglOrphanDirectNative(void *machine, int index) {
+	return FunctionCast(tglOrphanDirectNative, tglOrphanTimeoutOriginal)(machine, index);
+}
+
+void *tglOrphanEventTimeout(void *machine, int index) {
+	return tglOrphanRunTimeout(machine, index, tglOrphanDirectNative);
+}
+
+bool tglOrphanSerialize(void *, void *, OSSerialize *serializer) {
+	uint32_t out[TGLOrphanStamp::recordWords];
+	for (unsigned i = 0; i < TGLOrphanStamp::recordWords; ++i)
+		out[i] = __atomic_load_n(&tglOrphanRecord[i], __ATOMIC_RELAXED);
+	auto data = OSData::withBytes(out, sizeof(out));
+	if (!data) return false;
+	const bool ok = data->serialize(serializer);
+	data->release();
+	return ok;
+}
+
+bool tglVerifyOrphanPrologues(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+	const auto timeout = patcher.solveSymbol<mach_vm_address_t>(index, "__ZN19IGAccelEventMachine12eventTimeoutEi", address, size);
+	patcher.clearError();
+	const auto reason = patcher.solveSymbol<mach_vm_address_t>(index, "__ZN16IntelAccelerator15encodeDebugInfoE15IGTimeoutReason", address, size);
+	patcher.clearError();
+	return timeout >= address && reason >= address &&
+		TGLOrphanStamp::prologuesKnown(reinterpret_cast<const uint8_t *>(address), size,
+		                               static_cast<size_t>(timeout - address), static_cast<size_t>(reason - address));
+}
+
+void tglInstallOrphanStamp(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+	auto root = IORegistryEntry::getRegistryRoot();
+	const bool requested = checkKernelArgument("-wex-tgl-orphanstamp");
+	root->setProperty("TGLOrphanStampRequested", requested);
+	if (!requested) {
+		root->setProperty("TGLOrphanStampReady", false);
+		return;
+	}
+	bool ready = false;
+	if (rcsTraceReady()) {
+		// Reuse the single eventTimeout / encodeDebugInfo routes already installed by RCSReplayTrace.
+		ready = tglOrphanProloguesVerified;
+		if (ready) {
+			__atomic_store_n(&tglRCSTimeoutExtraReason, tglOrphanOnReason, __ATOMIC_RELEASE);
+			__atomic_store_n(&tglRCSTimeoutExtraWrap, tglOrphanRunTimeout, __ATOMIC_RELEASE);
+		}
+	} else {
+		ready = tglVerifyOrphanPrologues(patcher, index, address, size);
+		if (ready) {
+			KernelPatcher::RouteRequest capture("__ZN16IntelAccelerator15encodeDebugInfoE15IGTimeoutReason",
+			                                    tglOrphanReasonCapture, tglOrphanReasonOriginal);
+			ready = patcher.routeMultiple(index, &capture, 1, address, size) && tglOrphanReasonOriginal;
+			patcher.clearError();
+			if (ready) {
+				KernelPatcher::RouteRequest route("__ZN19IGAccelEventMachine12eventTimeoutEi",
+				                                  tglOrphanEventTimeout, tglOrphanTimeoutOriginal);
+				ready = patcher.routeMultiple(index, &route, 1, address, size) && tglOrphanTimeoutOriginal;
+				patcher.clearError();
+			}
+		}
+	}
+	root->setProperty("TGLOrphanStampReady", ready);
+	if (ready) if (auto live = OSSerializer::forTarget(nullptr, tglOrphanSerialize)) {
+		root->setProperty("TGLOrphanStampLive", live);
+		live->release();
+	}
+}
+}
+
 bool XE::installTGLCSB12(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
  KernelPatcher::RouteRequest routes[] {
   {"__ZN26IGHardwareCommandStreamer54initEP22IOGraphicsAccelerator2P10IOWorkLoopP12IGScheduler510IGHwCsType",wrapTGLCSBInit,orgTGLCSBInit},
@@ -16385,11 +16622,13 @@ bool XE::installTGLCSB12(KernelPatcher &patcher,size_t index,mach_vm_address_t a
  if (ok) {
   auto data=OSSerializer::forTarget(nullptr,tglCSBSerialize);
   if (data) {root->setProperty("TGLCSB12Live",data);data->release();}
+  if (auto rc6=OSSerializer::forTarget(nullptr,tglRC6Serialize)) {root->setProperty("TGLRC6Live",rc6);rc6->release();}
   auto modes=OSSerializer::forTarget(nullptr,tglCSBModeSerialize);
   if (modes) {root->setProperty("TGLCSBModeAtInit",modes);modes->release();}
  }
  tglCSB12Enabled=ok;
  patcher.clearError();
+ tglOrphanProloguesVerified=tglVerifyOrphanPrologues(patcher,index,address,size);
  installTGLRCSReplayTrace(patcher,index,address,size,ok && adlsDisplaySelected && xeProfile.identity==0x46808086);
  return ok;
 }

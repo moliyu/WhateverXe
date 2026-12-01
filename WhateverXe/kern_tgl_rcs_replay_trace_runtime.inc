@@ -23,6 +23,8 @@ unsigned tglRCSResetDrops {}, tglRCSTimeoutDrops {};
 uintptr_t tglRCSReplayOriginal {}, tglRCSTimeoutOriginal {}, tglRCSReasonOriginal {};
 uintptr_t tglRCSReplayCaller {}, tglRCSQueueReplayCaller {}, tglRCSSubmitCaller {};
 unsigned tglRCSReplayReady {};
+void (*tglRCSTimeoutExtraReason)(void *owner, unsigned reason) {};
+void *(*tglRCSTimeoutExtraWrap)(void *machine, int index, void *(*native)(void *, int)) {};
 
 bool rcsTraceReady() { return __atomic_load_n(&tglRCSReplayReady, __ATOMIC_ACQUIRE) != 0; }
 uintptr_t rcsTraceThread() { return reinterpret_cast<uintptr_t>(current_thread()); }
@@ -69,11 +71,20 @@ void rcsTraceReason(void *owner, unsigned reason) {
         if (owner && timeout && timeout->owner == reinterpret_cast<uintptr_t>(owner) && reason < 32)
             timeout->reasons |= uint32_t(1) << reason;
     }
+    if (auto hook = __atomic_load_n(&tglRCSTimeoutExtraReason, __ATOMIC_ACQUIRE))
+        hook(owner, reason);
     FunctionCast(rcsTraceReason, tglRCSReasonOriginal)(owner, reason);
 }
 
+void *rcsTraceTimeoutNative(void *machine, int index) {
+    return FunctionCast(rcsTraceTimeoutNative, tglRCSTimeoutOriginal)(machine, index);
+}
+
 void *rcsTraceTimeout(void *machine, int index) {
-    auto native = [&] { return FunctionCast(rcsTraceTimeout, tglRCSTimeoutOriginal)(machine, index); };
+    auto native = [&] {
+        auto wrap = __atomic_load_n(&tglRCSTimeoutExtraWrap, __ATOMIC_ACQUIRE);
+        return wrap ? wrap(machine, index, rcsTraceTimeoutNative) : rcsTraceTimeoutNative(machine, index);
+    };
     if (!rcsTraceReady() || index < 0 || index >= int(StampCount)) return native();
     const auto object = reinterpret_cast<uintptr_t>(machine);
     const unsigned latest = tglRCSResets.issued();
