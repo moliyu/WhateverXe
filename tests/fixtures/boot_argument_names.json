@@ -162,5 +162,7 @@
   "-wex-tgl-orphanstamp": [],
   "-wex-tgl-no-posh": [],
   "-wex-tgl-domain-restore": [],
-  "-wex-hdmi-scdc": []
+  "-wex-hdmi-scdc": [],
+  "-wex-tgl-prefer-3d-blit": [],
+  "-wex-tgl-push-diag": []
 }

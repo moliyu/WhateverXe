@@ -129,6 +129,7 @@ void endTGLBootMode(void *path) {
 #include "kern_tgl_posh_domain_policy.hpp"
 #include "kern_tgl_rcs_replay_trace.hpp"
 #include "kern_tgl_hdmi_scdc.hpp"
+#include "kern_tgl_blit_push_policy.hpp"
 
 namespace {
 bool tglInstallGpuRec(KernelPatcher &,size_t,mach_vm_address_t,size_t);
@@ -12429,6 +12430,7 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
             const bool heapDepthReady=hizReady && installTGLHeapDepthResolve(patcher,currentGraphics,index,address,size);
             IORegistryEntry::getRegistryRoot()->setProperty("TGLHeapDepthResolveReady",heapDepthReady);
             const bool pushWaitReady=installTGLSchedulerPush(patcher,index,address,size);
+            installTGLBlitPushPolicy(patcher,index,address,size,pushWaitReady);
             installTGLVDEnc(patcher,index,address,size);
             // A deferred render must be submitted before the copy decoder reads
             // its resource events. Native fill and buffer-copy tokens already
@@ -17649,6 +17651,136 @@ bool XE::wrapTGLSchedulerPush(void *scheduler,void *context,uint32_t start,uint3
     const auto result=TGLPushWait::wait(ops);
     if(result.decision==TGLPushWait::Decision::NoProgress)return false;
     return FunctionCast(wrapTGLSchedulerPush,callbackXE->orgTGLSchedulerPush)(scheduler,context,start,end,first,last);
+}
+
+namespace {
+TGLBlitPushPolicy::PushDiagLive tglPushDiagLive {};
+bool tglPrefer3DBlitReady {};
+bool tglPushDiagReady {};
+bool tglPushDiagPanicHookReady {};
+uintptr_t tglSubmitToRingPushRet {};
+
+bool tglPushWaitLiveSerialize(void *, void *, OSSerialize *serializer) {
+    uint32_t out[TGLBlitPushPolicy::LiveWords] {};
+    TGLBlitPushPolicy::snapshotLiveWords(
+        tglPushDiagLive, tglPushDiagReady, tglPushDiagPanicHookReady, tglPrefer3DBlitReady, out);
+    auto data = OSData::withBytes(out, sizeof(out));
+    if (!data) return false;
+    const bool ok = data->serialize(serializer);
+    data->release();
+    return ok;
+}
+}
+
+void XE::installTGLBlitPushPolicy(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size,bool pushWaitReady) {
+    auto root = IORegistryEntry::getRegistryRoot();
+
+    // 1. Opt-in -wex-tgl-prefer-3d-blit: steer auto-selected 3D-capable blits away from BCS.
+    const bool prefer3DReq = checkKernelArgument("-wex-tgl-prefer-3d-blit");
+    root->setProperty("TGLPrefer3DBlitRequested", prefer3DReq);
+    bool prefer3DReady = false;
+    if (prefer3DReq && currentGraphics && currentGraphics->loadIndex == index) {
+        const auto sym = patcher.solveSymbol<mach_vm_address_t>(index, TGLBlitPushPolicy::SubmitBlitSymbol, address, size);
+        patcher.clearError();
+        if (sym >= address && TGLBlitPushPolicy::matchesSubmitBlit(reinterpret_cast<const uint8_t *>(address), size, sym - address)) {
+            auto site = reinterpret_cast<uint8_t *>(address + TGLBlitPushPolicy::PatchSiteAddr);
+            patcher.routeBlock(reinterpret_cast<mach_vm_address_t>(site),
+                TGLBlitPushPolicy::PatchReplace, sizeof(TGLBlitPushPolicy::PatchReplace));
+            prefer3DReady = patcher.getError() == KernelPatcher::Error::NoError &&
+                !memcmp(site, TGLBlitPushPolicy::PatchReplace, sizeof(TGLBlitPushPolicy::PatchReplace));
+            patcher.clearError();
+        }
+    }
+    tglPrefer3DBlitReady = prefer3DReady;
+    root->setProperty("TGLPrefer3DBlitReady", prefer3DReady);
+
+    // 2. Opt-in -wex-tgl-push-diag: vtable wrap of IGScheduler5::push keeping upstream hook untouched.
+    const bool pushDiagReq = checkKernelArgument("-wex-tgl-push-diag");
+    root->setProperty("TGLPushDiagRequested", pushDiagReq);
+    bool pushDiagReady = false;
+    bool panicHookReady = false;
+    tglSubmitToRingPushRet = 0;
+    if (pushDiagReq && pushWaitReady && orgTGLSchedulerPush && tglPushGetStamps) {
+        const auto vtable = patcher.solveSymbol<mach_vm_address_t>(index, TGLBlitPushPolicy::Scheduler5VtableSymbol, address, size);
+        const auto pushSym = patcher.solveSymbol<mach_vm_address_t>(index, TGLBlitPushPolicy::Scheduler5PushSymbol, address, size);
+        const auto submitSym = patcher.solveSymbol<mach_vm_address_t>(index, TGLBlitPushPolicy::SubmitToRingSymbol, address, size);
+        patcher.clearError();
+        if (vtable && pushSym == address + TGLBlitPushPolicy::Scheduler5PushAddr) {
+            const auto slotAddr = vtable + TGLBlitPushPolicy::Scheduler5VtablePushOffset;
+            if (*reinterpret_cast<const mach_vm_address_t *>(slotAddr) == pushSym) {
+                if (submitSym >= address &&
+                    TGLBlitPushPolicy::matchesSubmitToRing(reinterpret_cast<const uint8_t *>(address), size, submitSym - address)) {
+                    tglSubmitToRingPushRet = static_cast<uintptr_t>(address + TGLBlitPushPolicy::SubmitToRingPushRetAddr);
+                    panicHookReady = true;
+                }
+                const mach_vm_address_t repl = reinterpret_cast<mach_vm_address_t>(wrapTGLSchedulerPushDiag);
+                patcher.routeBlock(slotAddr, reinterpret_cast<const uint8_t *>(&repl), sizeof(repl));
+                pushDiagReady = patcher.getError() == KernelPatcher::Error::NoError &&
+                    *reinterpret_cast<const mach_vm_address_t *>(slotAddr) == repl;
+                patcher.clearError();
+            }
+        }
+    }
+    if (!pushDiagReady) {
+        tglSubmitToRingPushRet = 0;
+        panicHookReady = false;
+    }
+    tglPushDiagReady = pushDiagReady;
+    tglPushDiagPanicHookReady = panicHookReady;
+    root->setProperty("TGLPushDiagReady", pushDiagReady);
+    root->setProperty("TGLPushDiagPanicHookReady", panicHookReady);
+    if (pushDiagReady) {
+        if (auto live = OSSerializer::forTarget(nullptr, tglPushWaitLiveSerialize)) {
+            root->setProperty("TGLPushWaitLive", live);
+            live->release();
+        }
+    }
+}
+
+bool XE::wrapTGLSchedulerPushDiag(void *scheduler,void *context,uint32_t start,uint32_t end,bool first,bool last) {
+    struct Ops {
+        TGLPushMemory memory;uintptr_t scheduler,context;
+        bool sample(TGLPushWait::Snapshot &s){return TGLPushWait::capture(memory,scheduler,context,s);}
+        void sleep(){
+            static uint64_t event;
+            assert_wait_timeout(reinterpret_cast<event_t>(&event),THREAD_UNINT,100,1000);
+            thread_block(THREAD_CONTINUE_NULL);
+        }
+    } ops {{callbackXE->tglPushGetStamps},reinterpret_cast<uintptr_t>(scheduler),reinterpret_cast<uintptr_t>(context)};
+    const auto result=TGLPushWait::wait(ops);
+    if(result.decision==TGLPushWait::Decision::NoProgress) {
+        uint8_t engine=0xFF;
+        ops.memory.read(reinterpret_cast<uintptr_t>(context)+0x6C,engine);
+        TGLBlitPushPolicy::record(tglPushDiagLive,result,engine,false);
+        if(TGLBlitPushPolicy::shouldEmitDiagnosticPanic(
+            result,reinterpret_cast<uintptr_t>(__builtin_return_address(0)),tglSubmitToRingPushRet)) {
+            PANIC("igfx",
+                "tgl-push NoProgress idx=%u eng=%u ret=%u->%u push=%u own=%u->%u dep=%u(%u:%u/%u) sleeps=%u prog=%u/%u/%u",
+                static_cast<unsigned>(result.last.index),
+                static_cast<unsigned>(engine),
+                static_cast<unsigned>(result.first.retired),
+                static_cast<unsigned>(result.last.retired),
+                static_cast<unsigned>(result.last.pushed),
+                static_cast<unsigned>(result.first.own),
+                static_cast<unsigned>(result.last.own),
+                static_cast<unsigned>(result.last.dependent ? 1U : 0U),
+                static_cast<unsigned>(result.last.dependency),
+                static_cast<unsigned>(result.last.observed),
+                static_cast<unsigned>(result.last.target),
+                static_cast<unsigned>(result.sleeps),
+                static_cast<unsigned>(result.ownProgress),
+                static_cast<unsigned>(result.dependencyProgress),
+                static_cast<unsigned>(result.retiredProgress));
+        }
+        return false;
+    }
+    const bool ok=FunctionCast(wrapTGLSchedulerPush,callbackXE->orgTGLSchedulerPush)(scheduler,context,start,end,first,last);
+    if(TGLBlitPushPolicy::shouldRecordSlowPath(result,ok)) {
+        uint8_t engine=0xFF;
+        ops.memory.read(reinterpret_cast<uintptr_t>(context)+0x6C,engine);
+        TGLBlitPushPolicy::record(tglPushDiagLive,result,engine,ok);
+    }
+    return ok;
 }
 
 uint32_t XE::wrapTGLMTLBlitExecute(uint32_t token, void *queue, void *resources,
