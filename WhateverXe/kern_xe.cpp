@@ -128,12 +128,14 @@ void endTGLBootMode(void *path) {
 #include "kern_tgl_orphan_stamp.hpp"
 #include "kern_tgl_posh_domain_policy.hpp"
 #include "kern_tgl_rcs_replay_trace.hpp"
+#include "kern_tgl_hdmi_scdc.hpp"
 
 namespace {
 bool tglInstallGpuRec(KernelPatcher &,size_t,mach_vm_address_t,size_t);
 void tglInstallHangWakeBalance(KernelPatcher &,size_t,mach_vm_address_t,size_t);
 void tglInstallOrphanStamp(KernelPatcher &,size_t,mach_vm_address_t,size_t);
 void tglInstallPOSHOff(KernelPatcher &,KernelPatcher::KextInfo *,mach_vm_address_t,size_t);
+void tglHDMISCDCInit(bool,bool,bool);
 }
 #include "kern_tgl_aux_call.hpp"
 #include "kern_xelp_video_irq.hpp"
@@ -14547,6 +14549,7 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
     adlsClockReady=ready;
     IORegistryEntry::getRegistryRoot()->setProperty("ADLSClockReady",ready);
     processADLSHDMILimit(patcher,index,address,size);
+    tglHDMISCDCInit(adlsDisplaySelected,adlsClockReady,orgTGLLightUpTMDS!=0 && orgTGLDisableDisplay!=0);
     const char *pg="__ZN19AppleIntelPowerWell21hwSetPowerWellStatePGEbj";
     const auto pgfn=patcher.solveSymbol<mach_vm_address_t>(index,pg,address,size);
     const uint8_t pgentry[]={0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53};
@@ -14572,6 +14575,239 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 	}
 	return false;
 }
+
+namespace {
+
+struct TGLHDMISCDCState {
+	uint32_t scdcPresentMask {};
+	uint32_t activeMask {};
+	uint32_t edidParsedCount {};
+	uint32_t enableAttempts {};
+	uint32_t enableSuccess {};
+	uint32_t enableFallback {};
+	uint32_t disableAttempts {};
+	uint32_t disableSuccess {};
+	uint32_t lastDdi {};
+	uint32_t lastPin {};
+	uint32_t lastPixelClockKHz {};
+	uint32_t lastWriteStatus {};
+	uint32_t lastWriteTries {};
+	uint32_t lastGmbus2 {};
+	uint32_t lastTransDdiBefore {};
+	uint32_t lastTransDdiAfter {};
+	uint32_t lastPostReadMask {};
+	uint32_t lastPostRegs {};
+	uint32_t lastMaxTmdsMHz {};
+	uint32_t lastHfVsdbFlags {};
+	uint32_t lastDisableStatus {};
+	uint32_t lastDisableGmbus2 {};
+};
+
+TGLHDMISCDCState tglHDMISCDCState {};
+bool tglHDMISCDCRequested {};
+bool tglHDMISCDCReady {};
+
+struct TGLHDMISCDCMMIO {
+	volatile uint8_t *base;
+	uint32_t read32(uint32_t reg) const {
+		return *reinterpret_cast<volatile uint32_t *>(base + reg);
+	}
+	void write32(uint32_t reg, uint32_t val) const {
+		*reinterpret_cast<volatile uint32_t *>(base + reg) = val;
+	}
+	void delayUs(uint32_t us) const { IODelay(us); }
+};
+
+volatile uint8_t *tglHDMISCDCBar(void *controller) {
+	if (!controller) return nullptr;
+	auto access = *reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(controller) + 0xC40);
+	if (!access) return nullptr;
+	auto base = *reinterpret_cast<volatile uint8_t **>(access + 0x50);
+	const auto size = *reinterpret_cast<uint32_t *>(access + 0x60);
+	return (base && size >= TGLHDMISCDC::MinBarSize) ? base : nullptr;
+}
+
+bool tglHDMISCDCSerialize(void *, void *, OSSerialize *serializer) {
+	uint32_t out[TGLHDMISCDC::LiveWords] {};
+	out[0]  = TGLHDMISCDC::LiveSchemaVersion;
+	out[1]  = tglHDMISCDCReady ? 1U : 0U;
+	out[2]  = __atomic_load_n(&tglHDMISCDCState.scdcPresentMask, __ATOMIC_ACQUIRE);
+	out[3]  = __atomic_load_n(&tglHDMISCDCState.activeMask, __ATOMIC_ACQUIRE);
+	out[4]  = __atomic_load_n(&tglHDMISCDCState.edidParsedCount, __ATOMIC_RELAXED);
+	out[5]  = __atomic_load_n(&tglHDMISCDCState.enableAttempts, __ATOMIC_RELAXED);
+	out[6]  = __atomic_load_n(&tglHDMISCDCState.enableSuccess, __ATOMIC_RELAXED);
+	out[7]  = __atomic_load_n(&tglHDMISCDCState.enableFallback, __ATOMIC_RELAXED);
+	out[8]  = __atomic_load_n(&tglHDMISCDCState.disableAttempts, __ATOMIC_RELAXED);
+	out[9]  = __atomic_load_n(&tglHDMISCDCState.disableSuccess, __ATOMIC_RELAXED);
+	out[10] = __atomic_load_n(&tglHDMISCDCState.lastDdi, __ATOMIC_RELAXED);
+	out[11] = __atomic_load_n(&tglHDMISCDCState.lastPin, __ATOMIC_RELAXED);
+	out[12] = __atomic_load_n(&tglHDMISCDCState.lastPixelClockKHz, __ATOMIC_RELAXED);
+	out[13] = __atomic_load_n(&tglHDMISCDCState.lastWriteStatus, __ATOMIC_RELAXED);
+	out[14] = __atomic_load_n(&tglHDMISCDCState.lastWriteTries, __ATOMIC_RELAXED);
+	out[15] = __atomic_load_n(&tglHDMISCDCState.lastGmbus2, __ATOMIC_RELAXED);
+	out[16] = __atomic_load_n(&tglHDMISCDCState.lastTransDdiBefore, __ATOMIC_RELAXED);
+	out[17] = __atomic_load_n(&tglHDMISCDCState.lastTransDdiAfter, __ATOMIC_RELAXED);
+	out[18] = __atomic_load_n(&tglHDMISCDCState.lastPostReadMask, __ATOMIC_RELAXED);
+	out[19] = __atomic_load_n(&tglHDMISCDCState.lastPostRegs, __ATOMIC_RELAXED);
+	out[20] = __atomic_load_n(&tglHDMISCDCState.lastMaxTmdsMHz, __ATOMIC_RELAXED);
+	out[21] = __atomic_load_n(&tglHDMISCDCState.lastHfVsdbFlags, __ATOMIC_RELAXED);
+	out[22] = __atomic_load_n(&tglHDMISCDCState.lastDisableStatus, __ATOMIC_RELAXED);
+	out[23] = __atomic_load_n(&tglHDMISCDCState.lastDisableGmbus2, __ATOMIC_RELAXED);
+	auto data = OSData::withBytes(out, sizeof(out));
+	if (!data) return false;
+	const bool ok = data->serialize(serializer);
+	data->release();
+	return ok;
+}
+
+void tglHDMISCDCInit(bool adlsSelected, bool clockReady, bool hooksReady) {
+	auto root = IORegistryEntry::getRegistryRoot();
+	tglHDMISCDCRequested = checkKernelArgument("-wex-hdmi-scdc");
+	tglHDMISCDCReady = tglHDMISCDCRequested && adlsSelected && clockReady && hooksReady;
+	root->setProperty("WEXHDMISCDCRequested", tglHDMISCDCRequested);
+	root->setProperty("WEXHDMISCDCReady", tglHDMISCDCReady);
+	if (tglHDMISCDCReady) {
+		if (auto live = OSSerializer::forTarget(nullptr, tglHDMISCDCSerialize)) {
+			root->setProperty("TGLHDMISCDCLive", live);
+			live->release();
+		}
+	}
+}
+
+void tglHDMISCDCObserveEDID(uint32_t ddi, uint32_t block, const uint8_t *data) {
+	if (!tglHDMISCDCReady || !data || ddi >= 9U) return;
+	const uint32_t bit = 1U << ddi;
+	if (block == 1U) {
+		if (data[126] == 0U) __atomic_fetch_and(&tglHDMISCDCState.scdcPresentMask, ~bit, __ATOMIC_RELEASE);
+		return;
+	}
+	if (block != 2U) return;
+	TGLHDMISCDC::SinkCaps caps {};
+	if (TGLHDMISCDC::parseCtaExtension(data, 128U, caps)) {
+		__atomic_fetch_add(&tglHDMISCDCState.edidParsedCount, 1U, __ATOMIC_RELAXED);
+		__atomic_store_n(&tglHDMISCDCState.lastMaxTmdsMHz, caps.maxTmdsMHz, __ATOMIC_RELAXED);
+		__atomic_store_n(&tglHDMISCDCState.lastHfVsdbFlags, caps.flagsByte, __ATOMIC_RELAXED);
+		if (caps.scdcPresent) __atomic_fetch_or(&tglHDMISCDCState.scdcPresentMask, bit, __ATOMIC_RELEASE);
+		else __atomic_fetch_and(&tglHDMISCDCState.scdcPresentMask, ~bit, __ATOMIC_RELEASE);
+	} else if (TGLHDMISCDC::validEdidChecksum(data, 128U) && data[0] == 0x02U) {
+		__atomic_fetch_and(&tglHDMISCDCState.scdcPresentMask, ~bit, __ATOMIC_RELEASE);
+	}
+}
+
+bool tglHDMISCDCBeforeLightUp(void *controller, void *path, const void *timing, bool eligible, uint32_t ddi, uint32_t pin) {
+	if (!tglHDMISCDCReady || !eligible || !controller || !path || ddi >= 9U) return false;
+	auto pb = static_cast<uint8_t *>(path);
+	const uint64_t pclk = timing ? *reinterpret_cast<const uint64_t *>(static_cast<const uint8_t *>(timing) + 0x28)
+	                             : *reinterpret_cast<const uint64_t *>(pb + 0x118);
+	const uint32_t bit = 1U << ddi;
+	const bool scdcPresent = (__atomic_load_n(&tglHDMISCDCState.scdcPresentMask, __ATOMIC_ACQUIRE) & bit) != 0U;
+	auto &transDdiShadow = *reinterpret_cast<uint32_t *>(pb + 0x12C);
+	const uint32_t before = transDdiShadow;
+
+	if (!TGLHDMISCDC::needsHighRateScdc(pclk, scdcPresent) ||
+	    (before & TGLHDMISCDC::TransDdiModeMask) != TGLHDMISCDC::TransDdiModeHDMI) {
+		transDdiShadow = TGLHDMISCDC::applyTransDdiBits(transDdiShadow, false);
+		if ((__atomic_load_n(&tglHDMISCDCState.activeMask, __ATOMIC_ACQUIRE) & bit) != 0U) {
+			if (auto base = tglHDMISCDCBar(controller)) {
+				TGLHDMISCDCMMIO io {base};
+				uint32_t tries = 0, lastSt = 0;
+				__atomic_fetch_add(&tglHDMISCDCState.disableAttempts, 1U, __ATOMIC_RELAXED);
+				const auto st = TGLHDMISCDC::writeByteWithRetry(io, pin, TGLHDMISCDC::ScdcRegTmdsConfig,
+					TGLHDMISCDC::ScdcTmdsDisable, 3U, tries, lastSt);
+				__atomic_store_n(&tglHDMISCDCState.lastDisableStatus, static_cast<uint32_t>(st), __ATOMIC_RELAXED);
+				__atomic_store_n(&tglHDMISCDCState.lastDisableGmbus2, lastSt, __ATOMIC_RELAXED);
+				if (st == TGLHDMISCDC::StatusOk)
+					__atomic_fetch_add(&tglHDMISCDCState.disableSuccess, 1U, __ATOMIC_RELAXED);
+			}
+			__atomic_fetch_and(&tglHDMISCDCState.activeMask, ~bit, __ATOMIC_RELEASE);
+		}
+		return false;
+	}
+
+	__atomic_fetch_add(&tglHDMISCDCState.enableAttempts, 1U, __ATOMIC_RELAXED);
+	__atomic_store_n(&tglHDMISCDCState.lastDdi, ddi, __ATOMIC_RELAXED);
+	__atomic_store_n(&tglHDMISCDCState.lastPin, pin, __ATOMIC_RELAXED);
+	__atomic_store_n(&tglHDMISCDCState.lastPixelClockKHz, static_cast<uint32_t>(pclk / 1000ULL), __ATOMIC_RELAXED);
+	__atomic_store_n(&tglHDMISCDCState.lastTransDdiBefore, before, __ATOMIC_RELAXED);
+
+	auto base = tglHDMISCDCBar(controller);
+	if (!base) {
+		__atomic_store_n(&tglHDMISCDCState.lastWriteStatus, static_cast<uint32_t>(TGLHDMISCDC::StatusDeadBar), __ATOMIC_RELAXED);
+		__atomic_store_n(&tglHDMISCDCState.lastTransDdiAfter, before, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&tglHDMISCDCState.enableFallback, 1U, __ATOMIC_RELAXED);
+		return false;
+	}
+
+	TGLHDMISCDCMMIO io {base};
+	uint32_t tries = 0, lastSt = 0;
+	const auto st = TGLHDMISCDC::writeByteWithRetry(io, pin, TGLHDMISCDC::ScdcRegTmdsConfig,
+		TGLHDMISCDC::ScdcTmdsHighRateEnable, 5U, tries, lastSt);
+	__atomic_store_n(&tglHDMISCDCState.lastWriteStatus, static_cast<uint32_t>(st), __ATOMIC_RELAXED);
+	__atomic_store_n(&tglHDMISCDCState.lastWriteTries, tries, __ATOMIC_RELAXED);
+	__atomic_store_n(&tglHDMISCDCState.lastGmbus2, lastSt, __ATOMIC_RELAXED);
+
+	if (st != TGLHDMISCDC::StatusOk) {
+		__atomic_store_n(&tglHDMISCDCState.lastTransDdiAfter, before, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&tglHDMISCDCState.enableFallback, 1U, __ATOMIC_RELAXED);
+		__atomic_fetch_and(&tglHDMISCDCState.activeMask, ~bit, __ATOMIC_RELEASE);
+		return false;
+	}
+
+	IODelay(TGLHDMISCDC::PostEnableSettleUs);
+	const uint32_t after = TGLHDMISCDC::applyTransDdiBits(before, true);
+	transDdiShadow = after;
+	__atomic_store_n(&tglHDMISCDCState.lastTransDdiAfter, after, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&tglHDMISCDCState.enableSuccess, 1U, __ATOMIC_RELAXED);
+	__atomic_fetch_or(&tglHDMISCDCState.activeMask, bit, __ATOMIC_RELEASE);
+	return true;
+}
+
+void tglHDMISCDCAfterLightUp(void *controller, uint32_t pin) {
+	if (!tglHDMISCDCReady || !controller) return;
+	auto base = tglHDMISCDCBar(controller);
+	if (!base) return;
+	IODelay(TGLHDMISCDC::PostEnableSettleUs);
+	TGLHDMISCDCMMIO io {base};
+	const uint8_t regs[4] {
+		TGLHDMISCDC::ScdcRegTmdsConfig,
+		TGLHDMISCDC::ScdcRegScramblerStatus,
+		TGLHDMISCDC::ScdcRegStatusFlags0,
+		TGLHDMISCDC::ScdcRegSinkVersion
+	};
+	uint32_t okMask = 0, packed = 0;
+	for (unsigned i = 0; i < 4U; ++i) {
+		uint8_t val = 0;
+		uint32_t stReg = 0;
+		if (TGLHDMISCDC::readByteWithRetry(io, pin, regs[i], val, 2U, stReg) == TGLHDMISCDC::StatusOk) {
+			okMask |= (1U << i);
+			packed |= (static_cast<uint32_t>(val) << (8U * i));
+		}
+	}
+	__atomic_store_n(&tglHDMISCDCState.lastPostReadMask, okMask, __ATOMIC_RELAXED);
+	__atomic_store_n(&tglHDMISCDCState.lastPostRegs, packed, __ATOMIC_RELAXED);
+}
+
+void tglHDMISCDCAfterDisable(void *controller, bool eligible, uint32_t ddi, uint32_t pin) {
+	if (!tglHDMISCDCReady || !controller || ddi >= 9U) return;
+	const uint32_t bit = 1U << ddi;
+	if ((__atomic_load_n(&tglHDMISCDCState.activeMask, __ATOMIC_ACQUIRE) & bit) == 0U) return;
+	__atomic_fetch_and(&tglHDMISCDCState.activeMask, ~bit, __ATOMIC_RELEASE);
+	if (!eligible) return;
+
+	auto base = tglHDMISCDCBar(controller);
+	if (!base) return;
+	TGLHDMISCDCMMIO io {base};
+	uint32_t tries = 0, lastSt = 0;
+	__atomic_fetch_add(&tglHDMISCDCState.disableAttempts, 1U, __ATOMIC_RELAXED);
+	const auto st = TGLHDMISCDC::writeByteWithRetry(io, pin, TGLHDMISCDC::ScdcRegTmdsConfig,
+		TGLHDMISCDC::ScdcTmdsDisable, 3U, tries, lastSt);
+	__atomic_store_n(&tglHDMISCDCState.lastDisableStatus, static_cast<uint32_t>(st), __ATOMIC_RELAXED);
+	__atomic_store_n(&tglHDMISCDCState.lastDisableGmbus2, lastSt, __ATOMIC_RELAXED);
+	if (st == TGLHDMISCDC::StatusOk)
+		__atomic_fetch_add(&tglHDMISCDCState.disableSuccess, 1U, __ATOMIC_RELAXED);
+}
+
+} // namespace
 
 // Opt-in HDMI mode admission; exact donor guards preserve native fallback.
 void XE::processADLSHDMILimit(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
@@ -19463,6 +19699,7 @@ uint32_t XE::wrapTGLPortDDC(void *port, uint32_t block, uint8_t *data, bool forc
 	if (r == 0 && data && (block == 1 || block == 2)) {
 		char key[40]; snprintf(key, sizeof(key), "TGLWEGPort%uDDC%s", id, block == 1 ? "Base" : "Extension");
 		IORegistryEntry::getRegistryRoot()->setProperty(key, data, 128);
+		tglHDMISCDCObserveEDID(id, block, data);
 	}
 	return r;
 }
@@ -20622,6 +20859,13 @@ uint32_t XE::wrapTGLDisableDisplay(void *controller, void *fb, void *path, uint8
 		if (tx.pending) { tx.pending = false; wrapTGLRegisterWrite(tx.access, tx.clockReg, tx.value); }
 		__sync_lock_release(&tx.thread);
 	}
+	if (port) {
+		auto cfg = *reinterpret_cast<uint32_t **>(static_cast<uint8_t *>(port) + 0x548);
+		if (cfg && cfg[0] < 9U && cfg[2] == 2U) {
+			const bool ok = s->tglHDMIEligible(cfg) && s->tglHDMIDDCEligible(cfg[1]);
+			tglHDMISCDCAfterDisable(controller, ok, cfg[0], cfg[1]);
+		}
+	}
 	tglObservePath(nullptr, path, 4, true, r, flag, caller);
 	return r;
 }
@@ -20693,7 +20937,19 @@ uint32_t XE::wrapTGLLightUpTMDS(void *controller, void *fb, void *path, const vo
 	auto plane = path ? *reinterpret_cast<void **>(static_cast<uint8_t *>(path) + 0x32C8) : nullptr;
 	tglObservePath(nullptr, path, 7, false, 0, 0, caller);
 	tglObserveScanout(fb, plane, 7, false, 0);
+	bool scdcEnabled = false;
+	uint32_t scdcPin = 0;
+	if (path && callbackXE) {
+		auto port = *reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(path) + 0x3648);
+		auto cfg = port ? *reinterpret_cast<uint32_t **>(port + 0x548) : nullptr;
+		if (cfg && cfg[0] < 9U && cfg[2] == 2U) {
+			const bool ok = callbackXE->tglHDMIEligible(cfg) && callbackXE->tglHDMIDDCEligible(cfg[1]);
+			scdcPin = cfg[1];
+			scdcEnabled = tglHDMISCDCBeforeLightUp(controller, path, timing, ok, cfg[0], scdcPin);
+		}
+	}
 	const auto r = FunctionCast(wrapTGLLightUpTMDS, callbackXE->orgTGLLightUpTMDS)(controller, fb, path, timing);
+	if (scdcEnabled) tglHDMISCDCAfterLightUp(controller, scdcPin);
 	tglObservePath(nullptr, path, 7, true, r, 0, caller);
 	tglObserveScanout(fb, plane, 7, true, r);
 	return r;

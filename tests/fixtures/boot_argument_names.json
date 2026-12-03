@@ -161,5 +161,6 @@
   "-wex-tgl-hangwake": [],
   "-wex-tgl-orphanstamp": [],
   "-wex-tgl-no-posh": [],
-  "-wex-tgl-domain-restore": []
+  "-wex-tgl-domain-restore": [],
+  "-wex-hdmi-scdc": []
 }
