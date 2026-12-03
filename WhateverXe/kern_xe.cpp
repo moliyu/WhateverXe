@@ -126,12 +126,14 @@ void endTGLBootMode(void *path) {
 #include "kern_tgl_hangwake_policy.hpp"
 #include "kern_tgl_noccs_policy.hpp"
 #include "kern_tgl_orphan_stamp.hpp"
+#include "kern_tgl_posh_domain_policy.hpp"
 #include "kern_tgl_rcs_replay_trace.hpp"
 
 namespace {
 bool tglInstallGpuRec(KernelPatcher &,size_t,mach_vm_address_t,size_t);
 void tglInstallHangWakeBalance(KernelPatcher &,size_t,mach_vm_address_t,size_t);
 void tglInstallOrphanStamp(KernelPatcher &,size_t,mach_vm_address_t,size_t);
+void tglInstallPOSHOff(KernelPatcher &,KernelPatcher::KextInfo *,mach_vm_address_t,size_t);
 }
 #include "kern_tgl_aux_call.hpp"
 #include "kern_xelp_video_irq.hpp"
@@ -596,9 +598,50 @@ static bool tglCPSRestorePointer(void *context,uintptr_t caller) {
  __atomic_fetch_add(&tglCPSCounts[15],1,__ATOMIC_RELAXED);
  return true;
 }
+// -wex-tgl-no-posh: repair restored RCS LRC POSH fields (CTX_CTRL bit 4 and
+// POSH_LRCA) on both initWithOptions and beginReset (239f8c7).
+bool tglPOSHRepairEnabled {};
+uint32_t tglPOSHRepairCounts[4] {};
+static volatile uint32_t *tglPOSHImage(void *context, uint64_t &lengthOut) {
+ auto c=static_cast<uint8_t *>(context);
+ if(!c || c[TGLPOSHOff::EngineOffset]!=0 || !tglCPSCPUAddress)return nullptr;
+ auto buffer=*reinterpret_cast<uint8_t **>(c+0x98);
+ if(!buffer)return nullptr;
+ const uint64_t len=*reinterpret_cast<uint64_t *>(buffer+0x20);
+ auto img=static_cast<volatile uint32_t *>(reinterpret_cast<void *(*)(void *)>(tglCPSCPUAddress)(buffer));
+ if(!TGLPOSHOff::lrcLayoutValid(img,len))return nullptr;
+ lengthOut=len;
+ return img;
+}
+static void tglPOSHRepair(void *context,bool reset,uint32_t savedLRCA) {
+ uint64_t len {};
+ auto img=tglPOSHImage(context,len);
+ if(!img) { __atomic_fetch_add(&tglPOSHRepairCounts[TGLPOSHOff::Declined],1,__ATOMIC_RELAXED);return; }
+ const uint8_t flags=static_cast<uint8_t *>(context)[TGLPOSHOff::FlagsOffset];
+ const auto outcome=TGLPOSHOff::applyRepair(img,len,flags,reset,savedLRCA);
+ if(outcome==TGLPOSHOff::KeptPOSH)return;
+ if(outcome<=TGLPOSHOff::Declined)__atomic_fetch_add(&tglPOSHRepairCounts[outcome],1,__ATOMIC_RELAXED);
+ if(outcome==TGLPOSHOff::Declined)return;
+ asm volatile("clflush (%0)"::"r"(&img[TGLPOSHOff::ControlValOffset/4]):"memory");
+ asm volatile("clflush (%0)"::"r"(&img[TGLPOSHOff::LRCAValOffset/4]):"memory");
+ asm volatile("mfence":::"memory");
+}
+bool tglPOSHRepairSerialize(void *,void *,OSSerialize *serializer) {
+ uint32_t out[5] {1};
+ for(unsigned i=0;i<4;++i)out[i+1]=__atomic_load_n(&tglPOSHRepairCounts[i],__ATOMIC_RELAXED);
+ auto data=OSData::withBytes(out,sizeof(out));if(!data)return false;
+ const bool ok=data->serialize(serializer);data->release();return ok;
+}
 bool tglCPSRestore(void *context) {
  const auto caller=reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+ const bool reset=caller!=tglCPSRestoreCaller;
+ uint32_t savedLRCA {};
+ if(tglPOSHRepairEnabled && reset) {
+  uint64_t len {};
+  if(auto img=tglPOSHImage(context,len))savedLRCA=img[TGLPOSHOff::LRCAValOffset/4];
+ }
  const bool result=FunctionCast(tglCPSRestore,tglCPSRestoreOriginal)(context);
+ if(result && tglPOSHRepairEnabled)tglPOSHRepair(context,reset,savedLRCA);
  if(result && caller==tglCPSRestoreCaller)adlnCaptureOwnedGolden(context);
  return result && tglCPSRestorePointer(context,caller) &&
   (caller!=tglCPSRestoreCaller || tglAlderLakeNGoldenRestore(context));
@@ -12150,7 +12193,13 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
  }
  const bool surfaceABIReady=tglInstallSonomaSurfaceABI(patcher,index,address,size,false);
  IORegistryEntry::getRegistryRoot()->setProperty("TGLSonomaSurfaceAcceleratorReady",surfaceABIReady);
- if(adlnDetected && (checkKernelArgument("-wex-adln-kernel-ctx") || adlnNativeRCSProfileRequested))adlnPrepareRCSProfile(patcher,index,address,size);
+ const bool adlRCSProfile=adlnDetected && (checkKernelArgument("-wex-adln-kernel-ctx") || adlnNativeRCSProfileRequested);
+ if(!adlRCSProfile)tglInstallPOSHOff(patcher,currentGraphics,address,size);
+ else {
+  IORegistryEntry::getRegistryRoot()->setProperty("TGLPOSHOffRequested",checkKernelArgument("-wex-tgl-no-posh"));
+  IORegistryEntry::getRegistryRoot()->setProperty("TGLPOSHOff",false);
+ }
+ if(adlRCSProfile)adlnPrepareRCSProfile(patcher,index,address,size);
    // Serialize only the two direct stores in detectEDRAM. The original
    // forcewake and 1000ms sleep remain outside the shared gate.
    {
@@ -12925,6 +12974,13 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			}
 			patcher.clearError();
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLCPSColorPipeReady",cpsOK);
+			const bool poshRepairRequested=checkKernelArgument("-wex-tgl-no-posh");
+			tglPOSHRepairEnabled=cpsOK && poshRepairRequested && !adlRCSProfile;
+			IORegistryEntry::getRegistryRoot()->setProperty("TGLPOSHRepairRequested",poshRepairRequested);
+			IORegistryEntry::getRegistryRoot()->setProperty("TGLPOSHRepairReady",tglPOSHRepairEnabled);
+			if(tglPOSHRepairEnabled) if(auto live=OSSerializer::forTarget(nullptr,tglPOSHRepairSerialize)) {
+				IORegistryEntry::getRegistryRoot()->setProperty("TGLPOSHRepairLive",live);live->release();
+			}
 			// Linux Gen12 Wa_18022495364: an INDIRECT_CTX cache invalidation,
 			// distinct from ring PIPE_CONTROL. Keep the per-context batch intact.
 			bool contextCacheOK=!contextCacheRequested;
@@ -16374,6 +16430,113 @@ void tglInstallHangWakeBalance(KernelPatcher &patcher, size_t index, mach_vm_add
 	}
 }
 
+// Opt-in -wex-tgl-no-posh: patch runtime queue graphics context params (0xB0BC0)
+// from 0x1C to 0x0C while keeping startup/golden 0xB09A4 intact.
+void tglInstallPOSHOff(KernelPatcher &patcher, KernelPatcher::KextInfo *kextInfo, mach_vm_address_t address, size_t size) {
+	auto root = IORegistryEntry::getRegistryRoot();
+	const bool requested = checkKernelArgument("-wex-tgl-no-posh");
+	root->setProperty("TGLPOSHOffRequested", requested);
+	if (!requested) {
+		root->setProperty("TGLPOSHOff", false);
+		return;
+	}
+	bool ready = kextInfo && TGLPOSHOff::qualifyQueuePatch(reinterpret_cast<const uint8_t *>(address), size);
+	if (ready) {
+		auto site = reinterpret_cast<uint8_t *>(address + TGLPOSHOff::QueueCopyOffset);
+		KernelPatcher::LookupPatch patch {kextInfo, TGLPOSHOff::BeforeBytes, TGLPOSHOff::AfterBytes, sizeof(TGLPOSHOff::BeforeBytes), 1};
+		patcher.applyLookupPatch(&patch, site, sizeof(TGLPOSHOff::BeforeBytes) + 1);
+		ready = patcher.getError() == KernelPatcher::Error::NoError &&
+		        memcmp(site, TGLPOSHOff::AfterBytes, sizeof(TGLPOSHOff::AfterBytes)) == 0 &&
+		        memcmp(reinterpret_cast<const void *>(address + TGLPOSHOff::InitCopyOffset),
+		               TGLPOSHOff::BeforeBytes, sizeof(TGLPOSHOff::BeforeBytes)) == 0;
+		patcher.clearError();
+	}
+	root->setProperty("TGLPOSHOff", ready);
+	if (!ready)
+		SYSLOG("igfx", "TGL POSH-off patch not applied (donor bytes differ)");
+}
+
+// Opt-in -wex-tgl-domain-restore: snapshot render-domain registers cleared by
+// GDRST (0x2050, 0x2054, 0x20B4, plus CCS counterparts when CCS is enabled)
+// once RCS processes its first CSB event, then restore before reset replay.
+bool tglDomainRestoreEnabled {};
+bool tglDomainRecorded {};
+bool tglDomainCCSIncluded {};
+uint32_t tglDomainRestoreCount {};
+uint32_t tglDomainRecordRetries {};
+uint32_t tglDomainSavedValues[TGLDomainRestore::TotalCount] {};
+uint32_t tglDomainLastBefore[TGLDomainRestore::RcsCount] {};
+uint32_t tglDomainLastAfter[TGLDomainRestore::RcsCount] {};
+
+void tglRecordDomainRegisters(TGLCSBIO &io) {
+	if (!tglDomainRestoreEnabled || __atomic_load_n(&tglDomainRecorded, __ATOMIC_ACQUIRE))
+		return;
+	if (!io.owner || !io.bar || tglHost.barSize < 0x20000)
+		return;
+	uint64_t features {};
+	memcpy(&features, io.owner + 0x1190, sizeof(features));
+	const bool ccsOn = TGLGpuRec::ccsEnabled(features) != 0;
+	const unsigned count = TGLDomainRestore::activeCount(ccsOn);
+	io.acquire();
+	uint32_t captured[TGLDomainRestore::TotalCount] {};
+	for (unsigned i = 0; i < count; ++i) {
+		const auto &spec = TGLDomainRestore::Registers[i];
+		const uint32_t raw = *reinterpret_cast<volatile uint32_t *>(io.bar + spec.reg);
+		if (!TGLDomainRestore::recordValue(raw, spec.masked, captured[i])) {
+			__atomic_fetch_add(&tglDomainRecordRetries, 1, __ATOMIC_RELAXED);
+			return;
+		}
+	}
+	for (unsigned i = 0; i < count; ++i)
+		tglDomainSavedValues[i] = captured[i];
+	tglDomainCCSIncluded = ccsOn;
+	__atomic_store_n(&tglDomainRecorded, true, __ATOMIC_RELEASE);
+}
+
+void tglRestoreDomainRegisters(void *streamer) {
+	if (!tglDomainRestoreEnabled || !__atomic_load_n(&tglDomainRecorded, __ATOMIC_ACQUIRE))
+		return;
+	TGLCSBIO io(streamer, 0);
+	if (!TGLDomainRestore::isRenderDomainEngine(io.engine) || !io.bar || tglHost.barSize < 0x20000)
+		return;
+	const unsigned count = TGLDomainRestore::activeCount(tglDomainCCSIncluded);
+	io.acquire();
+	for (unsigned i = 0; i < TGLDomainRestore::RcsCount; ++i) {
+		const uint32_t raw = *reinterpret_cast<volatile uint32_t *>(io.bar + TGLDomainRestore::Registers[i].reg);
+		__atomic_store_n(&tglDomainLastBefore[i], raw, __ATOMIC_RELAXED);
+	}
+	for (unsigned i = 0; i < count; ++i) {
+		const auto &spec = TGLDomainRestore::Registers[i];
+		auto reg = reinterpret_cast<volatile uint32_t *>(io.bar + spec.reg);
+		*reg = TGLDomainRestore::encodeWriteValue(tglDomainSavedValues[i], spec.masked);
+	}
+	for (unsigned i = 0; i < TGLDomainRestore::RcsCount; ++i) {
+		const uint32_t raw = *reinterpret_cast<volatile uint32_t *>(io.bar + TGLDomainRestore::Registers[i].reg);
+		__atomic_store_n(&tglDomainLastAfter[i], raw, __ATOMIC_RELAXED);
+	}
+	__atomic_fetch_add(&tglDomainRestoreCount, 1, __ATOMIC_RELAXED);
+}
+
+bool tglDomainRestoreSerialize(void *, void *, OSSerialize *serializer) {
+	uint32_t out[TGLDomainRestore::LiveWords] {1};
+	out[1] = tglDomainRestoreEnabled ? 1U : 0U;
+	const bool rec = __atomic_load_n(&tglDomainRecorded, __ATOMIC_ACQUIRE);
+	out[2] = rec ? 1U : 0U;
+	out[3] = (rec && tglDomainCCSIncluded) ? 1U : 0U;
+	out[4] = __atomic_load_n(&tglDomainRestoreCount, __ATOMIC_RELAXED);
+	out[5] = __atomic_load_n(&tglDomainRecordRetries, __ATOMIC_RELAXED);
+	for (unsigned i = 0; i < TGLDomainRestore::RcsCount; ++i) {
+		out[6 + i]  = rec ? tglDomainSavedValues[i] : 0U;
+		out[9 + i]  = __atomic_load_n(&tglDomainLastBefore[i], __ATOMIC_RELAXED);
+		out[12 + i] = __atomic_load_n(&tglDomainLastAfter[i], __ATOMIC_RELAXED);
+	}
+	auto data = OSData::withBytes(out, sizeof(out));
+	if (!data) return false;
+	const bool ok = data->serialize(serializer);
+	data->release();
+	return ok;
+}
+
 // Live read-only RC6 + forcewake refcount/register readout (TGLRC6Live, schema 1).
 constexpr uint32_t tglRC6WakeRegs[8] {0xA188, 0x130044, 0xA278, 0xD84, 0xA540, 0xD50, 0xA560, 0xD70};
 constexpr uint32_t tglRC6Regs[16] {
@@ -16626,6 +16789,13 @@ bool XE::installTGLCSB12(KernelPatcher &patcher,size_t index,mach_vm_address_t a
   auto modes=OSSerializer::forTarget(nullptr,tglCSBModeSerialize);
   if (modes) {root->setProperty("TGLCSBModeAtInit",modes);modes->release();}
  }
+ const bool domainRestoreRequested=checkKernelArgument("-wex-tgl-domain-restore");
+ tglDomainRestoreEnabled=ok && domainRestoreRequested;
+ root->setProperty("TGLDomainRestoreRequested",domainRestoreRequested);
+ root->setProperty("TGLDomainRestoreReady",tglDomainRestoreEnabled);
+ if (tglDomainRestoreEnabled) if (auto live=OSSerializer::forTarget(nullptr,tglDomainRestoreSerialize)) {
+  root->setProperty("TGLDomainRestoreLive",live);live->release();
+ }
  tglCSB12Enabled=ok;
  patcher.clearError();
  tglOrphanProloguesVerified=tglVerifyOrphanPrologues(patcher,index,address,size);
@@ -16652,12 +16822,15 @@ void XE::wrapTGLCSBWake(void *streamer) { tglCSBInitialize(streamer); }
 void XE::wrapTGLCSBReset(void *streamer) {
  rcsTraceReset(streamer,[&] {
   tglGpuRecBeforeReplay();
+  tglRestoreDomainRegisters(streamer);
   tglCSBInitialize(streamer);
   FunctionCast(wrapTGLCSBReset,callbackXE->orgTGLCSBReset)(streamer);
  });
 }
 void XE::wrapTGLCSBProcess(void *streamer,uint32_t flags) {
  TGLCSBIO io(streamer,flags);auto &engine=tglCSBEngines[io.engine];
+ if (tglDomainRestoreEnabled && !__atomic_load_n(&tglDomainRecorded,__ATOMIC_ACQUIRE) && io.engine==0)
+  tglRecordDomainRegisters(io);
  if (engine.streamer!=streamer ||
   *reinterpret_cast<uint32_t *>(io.streamer+0x1C04)!=engine.state.head)
   PANIC("igfx","CSB12 native/software head mismatch e=%u",io.engine);
