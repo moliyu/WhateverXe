@@ -130,6 +130,7 @@ void endTGLBootMode(void *path) {
 #include "kern_tgl_rcs_replay_trace.hpp"
 #include "kern_tgl_hdmi_scdc.hpp"
 #include "kern_tgl_blit_push_policy.hpp"
+#include "kern_tgl_wake_hpd_policy.hpp"
 
 namespace {
 bool tglInstallGpuRec(KernelPatcher &,size_t,mach_vm_address_t,size_t);
@@ -14552,6 +14553,7 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
     IORegistryEntry::getRegistryRoot()->setProperty("ADLSClockReady",ready);
     processADLSHDMILimit(patcher,index,address,size);
     tglHDMISCDCInit(adlsDisplaySelected,adlsClockReady,orgTGLLightUpTMDS!=0 && orgTGLDisableDisplay!=0);
+    installTGLWakeHPDFilter(patcher,index,address,size);
     const char *pg="__ZN19AppleIntelPowerWell21hwSetPowerWellStatePGEbj";
     const auto pgfn=patcher.solveSymbol<mach_vm_address_t>(index,pg,address,size);
     const uint8_t pgentry[]={0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53};
@@ -14674,6 +14676,43 @@ void tglHDMISCDCInit(bool adlsSelected, bool clockReady, bool hooksReady) {
 			live->release();
 		}
 	}
+}
+
+TGLWakeHPDPolicy::State tglWakeHPDState {};
+bool tglWakeHPDRequested {};
+bool tglWakeHPDReady {};
+bool tglWakeHPDDPReady {};
+
+uint64_t tglWakeHPDNowNs() {
+	uint64_t uptime = 0, ns = 0;
+	clock_get_uptime(&uptime);
+	absolutetime_to_nanoseconds(uptime, &ns);
+	return ns;
+}
+
+bool tglWakeHPDResolveFB(void *fb, void *&portOut, uint32_t &ddiOut) {
+	if (!fb) return false;
+	auto bytes = static_cast<uint8_t *>(fb);
+	const int32_t sel = *reinterpret_cast<const int32_t *>(bytes + 0x3FD8);
+	auto path = *reinterpret_cast<uint8_t **>(bytes + (sel != -1 ? 0x4A08 : 0x49F0));
+	if (!path) return false;
+	auto port = *reinterpret_cast<uint8_t **>(path + 0x3648);
+	if (!port) return false;
+	auto cfg = *reinterpret_cast<const uint32_t * const *>(port + 0x548);
+	if (!cfg || cfg[0] >= TGLWakeHPDPolicy::MaxDDIs) return false;
+	portOut = port;
+	ddiOut = cfg[0];
+	return true;
+}
+
+bool tglWakeHPDSerialize(void *, void *, OSSerialize *serializer) {
+	uint32_t out[TGLWakeHPDPolicy::LiveWords] {};
+	TGLWakeHPDPolicy::snapshotLiveWords(tglWakeHPDState, tglWakeHPDReady, tglWakeHPDDPReady, out);
+	auto data = OSData::withBytes(out, sizeof(out));
+	if (!data) return false;
+	const bool ok = data->serialize(serializer);
+	data->release();
+	return ok;
 }
 
 void tglHDMISCDCObserveEDID(uint32_t ddi, uint32_t block, const uint8_t *data) {
@@ -14810,6 +14849,93 @@ void tglHDMISCDCAfterDisable(void *controller, bool eligible, uint32_t ddi, uint
 }
 
 } // namespace
+
+void XE::installTGLWakeHPDFilter(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+	auto root = IORegistryEntry::getRegistryRoot();
+	tglWakeHPDRequested = checkKernelArgument("-wex-tgl-wake-hpd-filter");
+	root->setProperty("TGLWakeHPDFilterRequested", tglWakeHPDRequested);
+	bool ready = false;
+	if (tglWakeHPDRequested && adlsDisplaySelected && !orgDisplay13Hotplug &&
+	    currentFramebuffer && currentFramebuffer->loadIndex == index) {
+		mach_vm_address_t powerFn {}, hotplugFn {}, hpdLowFn {};
+		KernelPatcher::SolveRequest syms[] {
+			{TGLWakeHPDPolicy::SetFBPowerStateSymbol, powerFn},
+			{TGLWakeHPDPolicy::InvokeHotplugSymbol, hotplugFn},
+			{TGLWakeHPDPolicy::IsHPDLowSymbol, hpdLowFn},
+		};
+		const bool solved = patcher.solveMultiple(index, syms, arrsize(syms), address, size);
+		patcher.clearError();
+		if (solved && powerFn >= address && hotplugFn >= address && hpdLowFn >= address &&
+		    TGLWakeHPDPolicy::matchesFramebuffer(reinterpret_cast<const uint8_t *>(address), size,
+		                                         powerFn - address, hotplugFn - address, hpdLowFn - address)) {
+			KernelPatcher::RouteRequest routes[] {
+				{TGLWakeHPDPolicy::SetFBPowerStateSymbol, wrapTGLWakeSetFBPower, orgTGLWakeSetFBPower},
+				{TGLWakeHPDPolicy::InvokeHotplugSymbol, wrapTGLWakeHotplug, orgTGLWakeHotplug},
+			};
+			ready = patcher.routeMultiple(index, routes, arrsize(routes), address, size) &&
+			        orgTGLWakeSetFBPower != 0 && orgTGLWakeHotplug != 0;
+			patcher.clearError();
+			if (ready) fnTGLPortIsHPDLow = hpdLowFn;
+		}
+	}
+	tglWakeHPDReady = ready;
+	tglWakeHPDDPReady = ready && orgTGLDPPower != 0 && fnTGLPortIsHPDLow != 0;
+	root->setProperty("TGLWakeHPDFilterReady", tglWakeHPDReady);
+	root->setProperty("TGLWakeHPDFilterDPReady", tglWakeHPDDPReady);
+	if (tglWakeHPDReady) {
+		if (auto live = OSSerializer::forTarget(nullptr, tglWakeHPDSerialize)) {
+			root->setProperty("TGLWakeHPDLive", live);
+			live->release();
+		}
+	}
+}
+
+uint32_t XE::wrapTGLWakeSetFBPower(void *fb, uint32_t newState) {
+	auto s = callbackXE;
+	auto orig = FunctionCast(wrapTGLWakeSetFBPower, s->orgTGLWakeSetFBPower);
+	if (!tglWakeHPDReady || !fb) return orig(fb, newState);
+
+	void *port = nullptr;
+	uint32_t ddi = TGLWakeHPDPolicy::MaxDDIs;
+	const bool resolved = tglWakeHPDResolveFB(fb, port, ddi);
+	const uint32_t clamped = newState >= 3U ? 2U : newState;
+	auto fbBytes = static_cast<uint8_t *>(fb);
+	const uint32_t prevState = *reinterpret_cast<const uint32_t *>(fbBytes + 0x4284);
+	const bool connected = *reinterpret_cast<const uint8_t *>(fbBytes + 0x1E0) != 0U;
+
+	TGLWakeHPDPolicy::TransitionAction act = TGLWakeHPDPolicy::TransitionAction::None;
+	if (resolved) {
+		act = TGLWakeHPDPolicy::onEnterPowerTransition(
+			tglWakeHPDState, ddi, prevState, clamped, connected,
+			reinterpret_cast<uintptr_t>(current_thread()), tglWakeHPDNowNs());
+	}
+
+	const uint32_t ret = orig(fb, newState);
+
+	if (resolved && act == TGLWakeHPDPolicy::TransitionAction::WakingFromDoze) {
+		bool hpdLowNow = false;
+		if (port && s->fnTGLPortIsHPDLow) {
+			using IsHPDLowFn = bool (*)(void *);
+			hpdLowNow = reinterpret_cast<IsHPDLowFn>(s->fnTGLPortIsHPDLow)(port);
+		}
+		uint32_t replayMode = 0;
+		if (TGLWakeHPDPolicy::onExitWakeTransition(tglWakeHPDState, ddi, hpdLowNow, tglWakeHPDNowNs(), replayMode)) {
+			void *controller = *reinterpret_cast<void **>(fbBytes + 0x1D0);
+			if (controller && s->orgTGLWakeHotplug) {
+				FunctionCast(wrapTGLWakeHotplug, s->orgTGLWakeHotplug)(controller, ddi, replayMode);
+			}
+		}
+	}
+	return ret;
+}
+
+void XE::wrapTGLWakeHotplug(void *controller, uint32_t ddi, uint32_t mode) {
+	auto s = callbackXE;
+	if (tglWakeHPDReady && TGLWakeHPDPolicy::shouldSuppressHotplug(tglWakeHPDState, ddi, mode, tglWakeHPDNowNs())) {
+		return;
+	}
+	FunctionCast(wrapTGLWakeHotplug, s->orgTGLWakeHotplug)(controller, ddi, mode);
+}
 
 // Opt-in HDMI mode admission; exact donor guards preserve native fallback.
 void XE::processADLSHDMILimit(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
@@ -18838,7 +18964,19 @@ uint32_t XE::wrapTGLDPPower(void *port, uint8_t state) {
 	auto s = callbackXE;
 	const auto effective = static_cast<uint8_t>(record[3]);
 	tglAUXRecord(port, 2, false, 0, state, effective);
-	const auto result = FunctionCast(wrapTGLDPPower, s->orgTGLDPPower)(port, effective);
+	auto result = FunctionCast(wrapTGLDPPower, s->orgTGLDPPower)(port, effective);
+	if (tglWakeHPDDPReady && effective == 1U && config && config[0] < TGLWakeHPDPolicy::MaxDDIs &&
+	    s->fnTGLPortIsHPDLow &&
+	    TGLWakeHPDPolicy::isDPWakeWaitingThread(tglWakeHPDState, config[0], reinterpret_cast<uintptr_t>(current_thread()))) {
+		using IsHPDLowFn = bool (*)(void *);
+		auto isLowFn = reinterpret_cast<IsHPDLowFn>(s->fnTGLPortIsHPDLow);
+		result = TGLWakeHPDPolicy::waitAndRetryDPWake(
+			tglWakeHPDState, result,
+			[&]() { return isLowFn(port); },
+			[&]() { return FunctionCast(wrapTGLDPPower, s->orgTGLDPPower)(port, effective); },
+			[](uint32_t ms) { IOSleep(ms); }
+		);
+	}
 	tglConnectionRecord(port, 4, true, result, effective, caller);
 	tglAUXRecord(port, 2, true, result, state, effective);
 	clock_get_uptime(&uptime); absolutetime_to_nanoseconds(uptime, record + 1);

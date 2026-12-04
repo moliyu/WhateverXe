@@ -1008,6 +1008,12 @@ private:
 	static uint32_t wrapTGLPortState(void *port);
 	static uint32_t wrapTGLDPPower(void *port, uint8_t state);
 	static uint32_t wrapTGLSinkCount(void *port, uint8_t *count);
+	mach_vm_address_t orgTGLWakeSetFBPower {};
+	mach_vm_address_t orgTGLWakeHotplug {};
+	mach_vm_address_t fnTGLPortIsHPDLow {};
+	static uint32_t wrapTGLWakeSetFBPower(void *fb, uint32_t newState);
+	static void wrapTGLWakeHotplug(void *controller, uint32_t ddi, uint32_t mode);
+	void installTGLWakeHPDFilter(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
 	// Shared across TC ports: native HAL performs an unprotected FIA RMW.
 	// Kept for the routed kext lifetime; distinct from path-pool/power locks.
 	IORecursiveLock *tglModeTransitionLock {};
