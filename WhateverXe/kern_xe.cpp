@@ -47,6 +47,7 @@
 #include "kern_display13_fb_memory.hpp"
 #include "kern_display13_handoff.hpp"
 #include "kern_tgl_edp_handoff.hpp"
+#include "kern_xeguc_policy.hpp"
 
 namespace {
 enum TGLBootPhase : unsigned { Unseen, Available, Checking, Retained, Finished };
@@ -522,11 +523,79 @@ bool tglCCSAlignmentSerialize(void *,void *,OSSerialize *serializer) {
  auto data=OSData::withBytes(out,sizeof(out));if (!data) return false;
  const bool ok=data->serialize(serializer);data->release();return ok;
 }
+// External XeGuC.kext firmware-scheduler cooperation (GuC 70 + SLPC + GuC RC6).
+// Active only when XeGuC publishes a non-"Off" status AND -disablegfxfirmware is absent.
+static volatile bool xegucFbStartDone {};
+static __attribute__((noinline)) bool xegucActive() {
+	if (checkKernelArgument("-disablegfxfirmware"))
+		return false;
+	static int cached = -1;
+	if (cached > 0)
+		return true;
+	const OSString *st = nullptr;
+	if (auto o = IORegistryEntry::getRegistryRoot()->getProperty("XeGuC"))
+		st = OSDynamicCast(OSString, o);
+	const bool active = XEGUC::statusActive(st ? st->getCStringNoCopy() : nullptr, false);
+	if (active) {
+		cached = 1;
+		auto root = IORegistryEntry::getRegistryRoot();
+		root->setProperty("WEXXeGuCSeen", true);
+		root->setProperty("G15XeGuCSeen", true);
+	}
+	return active;
+}
+static __attribute__((noinline)) bool xegucNoSlpc() {
+	auto o = IORegistryEntry::getRegistryRoot()->getProperty("XeGuCNoSLPC");
+	auto b = OSDynamicCast(OSBoolean, o);
+	return b && b->isTrue();
+}
+static __attribute__((noinline)) void xegucApplyGtWa(IOService *that) {
+	if (!that)
+		return;
+	auto a = reinterpret_cast<uint8_t *>(that);
+	const uint64_t flags = *reinterpret_cast<const uint64_t *>(a + 0x1190);
+	auto m = *reinterpret_cast<volatile uint8_t **>(a + 0x1240);
+	uint32_t st[3] {};
+	for (unsigned i = 0; m && i < 3; ++i) {
+		st[i] = *reinterpret_cast<volatile uint32_t *>(m + 0xC000);
+		IODelay(1000);
+	}
+	const uint32_t sched = static_cast<uint32_t>((flags >> 23) & 7);
+	uint64_t rec[3] {sched, st[0], st[2]};
+	IORegistryEntry::getRegistryRoot()->setProperty("WEXXeGuCSched4End", rec, sizeof(rec));
+	SYSLOG("igfx", "XeGuC sched4 end: sched=%u GUC_STATUS=%08x/%08x/%08x ukernel=%02x",
+		sched, st[0], st[1], st[2], (st[2] >> 8) & 0xFF);
+	if (sched != 4 || !m)
+		return;
+	auto r = [&](uint32_t off) { return *reinterpret_cast<volatile uint32_t *>(m + off); };
+	auto w = [&](uint32_t off, uint32_t v) { *reinterpret_cast<volatile uint32_t *>(m + off) = v; (void)r(off); };
+	*reinterpret_cast<volatile uint32_t *>(m + 0xA278) = 0x00010001u;
+	bool fw = false;
+	for (unsigned i = 0; i < 500; ++i) {
+		if (r(0xD84) & 1u) { fw = true; break; }
+		IODelay(100);
+	}
+	const uint32_t ff = r(0x20A0);
+	if (ff != ~0u)
+		w(0x20A0, ff | (1u << 19));
+	const uint32_t sel = r(0xFDC);
+	if (sel != ~0u)
+		w(0xFDC, sel | 0x80000000u);
+	w(0xE4F4, (1u << 24) | (1u << 8));
+	w(0xE48C, (1u << 25) | (1u << 9));
+	w(0xE18C, (1u << 31) | (1u << 15));
+	if (sel != ~0u)
+		w(0xFDC, sel);
+	uint32_t g[5] {static_cast<uint32_t>(fw), r(0x20A0), r(0xE4F4), r(0xE48C), r(0xE18C)};
+	IORegistryEntry::getRegistryRoot()->setProperty("WEXXeGuCGtWa", g, sizeof(g));
+	*reinterpret_cast<volatile uint32_t *>(m + 0xA278) = 0x00010000u;
+}
 // r140: a native-owned GGTT batch runs after RCS context restore. Unlike the
 // r137 one-time MMIO write, this follows the context that will render.
 uintptr_t tglCPSAllocate {},tglCPSCPUAddress {},tglCPSGPUAddress {};
 uintptr_t tglCPSRestoreOriginal {},tglCPSRestoreCaller {};
 static bool tglContextCacheEnabled;
+static bool xegucGuc70On {};
 static uintptr_t tglContextCacheInitOriginal;
 static bool tglAlderLakeNGoldenRestore(void *context);
 static void adlnCaptureOwnedGolden(void *context);
@@ -566,8 +635,20 @@ static bool tglCPSPrepare(void *owner) {
  // complete TGL timer value after every context restore; no read/modify/write.
  // r160: Wa_1606931601, masked EU early-read disable. Existing multicast
  // steering is retained; this adds no CPU MMIO write or synchronization wait.
- const uint32_t batch[] {0,0x11000005,0x7304,0x02000200,0x6604,0xE0040000,0xE4F4,0x40004000,0x05000000};
- bzero(cpu,extent);memcpy(cpu,batch,sizeof(batch));
+ uint32_t batch[32] {0,0x11000005,0x7304,0x02000200,0x6604,0xE0040000,0xE4F4,0x40004000};
+ unsigned nb=8;
+ if(xegucGuc70On) {
+  batch[nb++]=0x20E0;batch[nb++]=0x40004000; // FF_SLICE_CS_CHICKEN1 per-context preemption
+  batch[nb++]=0x2580;batch[nb++]=0x00060002; // CS_CHICKEN1 GPGPU thread-group preemption
+  batch[nb++]=0xE18C;batch[nb++]=0x80008000; // GEN10_SAMPLER_MODE ENABLE_SMALLPL
+  batch[nb++]=0x7018;batch[nb++]=0x20002000; // HIZ_CHICKEN Wa_1806527549
+  batch[nb++]=0x7300;batch[nb++]=0x00400040; // COMMON_SLICE_CHICKEN4 Wa_1606376872
+  batch[nb++]=0x20D8;batch[nb++]=0x00400040; // GEN12_CS_DEBUG_MODE2 Wa_18022495364
+  batch[1]=0x11000000u|(nb-3u);
+  batch[nb++]=0x04000001u; // MI_ARB_ON_OFF | MI_ARB_ENABLE
+ }
+ batch[nb++]=0x05000000u; // MI_BATCH_BUFFER_END
+ bzero(cpu,extent);memcpy(cpu,batch,nb*4);
  if(tglContextCacheEnabled)TGLContextCache::batch(cpu);
  // Publish CPU writes before first GPU use, independent of LLC policy.
  for(unsigned i=0;i<extent;i+=64)asm volatile("clflush (%0)"::"r"(cpu+i):"memory");
@@ -12283,9 +12364,11 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			const uint8_t objectSelectorFind[] {0xC7,0x80,0xE0,0x20,0,0,0,0x40,0,0x40};
 			const uint8_t objectSelectorReplace[] {0xC7,0x80,0xE0,0x20,0,0,0,0,0,0x40};
 			auto selectorSite=reinterpret_cast<uint8_t *>(address+0x25189);
+			const bool xegucAppleObj=xegucActive();
+			IORegistryEntry::getRegistryRoot()->setProperty("WEXXeGuCAppleObjPreempt",xegucAppleObj);
 			bool selectorOK=objectPreemptOK && !memcmp(selectorSite,objectSelectorFind,sizeof(objectSelectorFind));
 			patcher.clearError();
-			if(selectorOK) {
+			if(selectorOK && !xegucAppleObj) {
 				KernelPatcher::LookupPatch patch {currentGraphics,objectSelectorFind,objectSelectorReplace,sizeof(objectSelectorFind),1};
 				patcher.applyLookupPatch(&patch,selectorSite,sizeof(objectSelectorFind)+1);
 				selectorOK=patcher.getError()==KernelPatcher::Error::NoError && !memcmp(selectorSite,objectSelectorReplace,sizeof(objectSelectorReplace));
@@ -12296,13 +12379,15 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			// The replaced MMIO read was overwritten by the following MOV immediate.
 			const uint8_t ffDopFind[] {0x8B,0x90,0xEC,0x20,0,0,0xBA,0,0,1,0,0x89,0x90,0xEC,0x20,0,0};
 			const uint8_t ffDopReplace[] {0xBA,2,0,3,0,0x89,0x90,0xEC,0x20,0,0,0xBA,0,0,1,0,0x90};
+			const uint8_t ffDopReplaceGuC[] {0xBA,3,0,3,0,0x89,0x90,0xEC,0x20,0,0,0xBA,1,0,1,0,0x90};
+			const uint8_t *ffDopTarget=xegucAppleObj?ffDopReplaceGuC:ffDopReplace;
 			auto ffDopSite=reinterpret_cast<uint8_t *>(address+0x25166);
 			bool ffDopOK=selectorOK && !memcmp(ffDopSite,ffDopFind,sizeof(ffDopFind));
 			patcher.clearError();
 			if(ffDopOK) {
-				KernelPatcher::LookupPatch patch {currentGraphics,ffDopFind,ffDopReplace,sizeof(ffDopFind),1};
+				KernelPatcher::LookupPatch patch {currentGraphics,ffDopFind,ffDopTarget,sizeof(ffDopFind),1};
 				patcher.applyLookupPatch(&patch,ffDopSite,sizeof(ffDopFind)+1);
-				ffDopOK=patcher.getError()==KernelPatcher::Error::NoError && !memcmp(ffDopSite,ffDopReplace,sizeof(ffDopReplace));
+				ffDopOK=patcher.getError()==KernelPatcher::Error::NoError && !memcmp(ffDopSite,ffDopTarget,sizeof(ffDopReplace));
 			}
 			// r146: TGL FF_MODE2 must not be CPU read/modify/written. Linux's
 			// Wa1608008084 programs TDS128 | GS224 with all other fields zero.
@@ -12603,6 +12688,7 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			patcher.clearError();
 			const bool gucOK = patcher.routeMultiple(index, gucRequests, arrsize(gucRequests), address, size);
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLGuCDiagnosticRouted", gucOK);
+			xegucGuc70On = xegucActive();
 			// Guard every byte of the replaced straight-line write block; resume
 			// before its first branch. Never relocate a branch or kernel wait call.
 			const uint8_t dmaWrites[] {0x44,0x89,0xAF,0x10,0xC3,0,0,0x44,0x89,0xBF,0,0xC3,0,0,
@@ -13115,7 +13201,9 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
               {semSpace,tglSemaphoreSpace},
               {semCommand,tglSemaphoreCommand,tglOrigSemaphoreCommand}
              };
-             semaphoreTLBOK=patcher.routeMultiple(index,routes,arrsize(routes),address,size);
+             const bool xegucNativeSem=xegucActive();
+             IORegistryEntry::getRegistryRoot()->setProperty("WEXXeGuCNativeSemaphore",xegucNativeSem);
+             semaphoreTLBOK=patcher.routeMultiple(index,routes,XEGUC::semaphoreRouteCount(xegucNativeSem,arrsize(routes)),address,size);
             }
             patcher.clearError();
             IORegistryEntry::getRegistryRoot()->setProperty("TGLSemaphoreTLBReady",semaphoreTLBOK);
@@ -13703,8 +13791,8 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
    }
    // Diagnostic A/B: omit only r285's host frequency callback; retain HiZ and GUI fixes.
    // Default behavior is unchanged. Remove the argument to restore frequency control.
-   if(tglAcceleratorRequested && checkKernelArgument("-disablegfxfirmware") &&
-      !checkKernelArgument("-wex-no-host-rps")) {
+   if(tglAcceleratorRequested &&
+      XEGUC::shouldInstallHostRPS(checkKernelArgument("-disablegfxfirmware"),xegucActive(),xegucNoSlpc(),checkKernelArgument("-wex-no-host-rps"))) {
     const bool ready=xelpInstallHostRPS(patcher,index,address,size);
     IORegistryEntry::getRegistryRoot()->setProperty("TGLHostRPSReady",ready);
     patcher.clearError();
@@ -13856,7 +13944,7 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLWEGHDCP1ObservationsRouted", routed);
 				patcher.clearError();
 			}
-			if (checkKernelArgument("-disablegfxfirmware")) {
+			if (XEGUC::shouldEnableFBIRQ(checkKernelArgument("-disablegfxfirmware"), xegucActive())) {
 				KernelPatcher::RouteRequest irq[] {
 					{"__ZN31AppleIntelFramebufferController18hwEnableInterruptsEv",wrapTGLFBEnableIRQ,orgTGLFBEnableIRQ},
 					{"__ZN31AppleIntelFramebufferController13setupWorkLoopEP10IOWorkLoop",wrapTGLFBSetupIRQ,orgTGLFBSetupIRQ}
@@ -15790,6 +15878,15 @@ bool XE::wrapTGLFramebufferStart(IOService *that, IOService *provider) {
 
  if(!adlsPrepareBoot(provider))return false;
 
+ if (xegucActive()) {
+  auto old=OSDynamicCast(OSDictionary,that->getProperty("FeatureControl"));
+  auto features=old ? OSDictionary::withDictionary(old) : OSDictionary::withCapacity(1);
+  auto zero=OSNumber::withNumber(0ULL,32);
+  const bool ok=features && zero && features->setObject("GFMPPFM",zero) && that->setProperty("FeatureControl",features);
+  OSSafeReleaseNULL(zero);OSSafeReleaseNULL(features);
+  IORegistryEntry::getRegistryRoot()->setProperty("WEXXeGuCFBGFMPPFM",ok);
+ }
+
  // r88: use the native provider-workloop mode so IRQ registration does not
  // depend on a WindowServer framebuffer open after accelerator startup.
  if (callbackXE->tglAcceleratorRequested && checkKernelArgument("-disablegfxfirmware")) {
@@ -15811,6 +15908,11 @@ bool XE::wrapTGLFramebufferStart(IOService *that, IOService *provider) {
   if (live) {IORegistryEntry::getRegistryRoot()->setProperty("TGLIRQLive",live);live->release();}
   auto vm=OSSerializer::forTarget(nullptr,tglVMSerialize);
   if (vm) {IORegistryEntry::getRegistryRoot()->setProperty("TGLVMBoundary",vm);vm->release();}
+ } else if (xegucActive()) {
+  auto live=OSSerializer::forTarget(nullptr,tglIRQLiveSerialize);
+  if (live) {IORegistryEntry::getRegistryRoot()->setProperty("TGLIRQLive",live);live->release();}
+  auto vm=OSSerializer::forTarget(nullptr,tglVMSerialize);
+  if (vm) {IORegistryEntry::getRegistryRoot()->setProperty("TGLVMBoundary",vm);vm->release();}
  }
 
 	tglTimeEvent(22, 0, false, 0, 0);
@@ -15820,6 +15922,7 @@ bool XE::wrapTGLFramebufferStart(IOService *that, IOService *provider) {
  tglRecordStartOrder(4,that,9,0,0,result);
 	tglFBIRQPublish();
 	IORegistryEntry::getRegistryRoot()->setProperty("TGLFramebufferStartResult", result);
+	__atomic_store_n(&xegucFbStartDone,true,__ATOMIC_RELEASE);
  // Inspect the actual donor BAR map after framebuffer startup. This does
  // not change mapping attributes, page tables, registers or accelerator state.
  const bool venturaInspection=(XELP::kernelOS(version)==XELP::OS::Ventura);
@@ -15931,6 +16034,20 @@ bool XE::wrapTGLAcceleratorStart(IOService *that, IOService *provider) {
 		that->setProperty("Development",copy);copy->release();
 		pci->setProperty("N97NativeStartAllowed",true);
 	}
+	if (xegucActive()) {
+		const char *state="NoDevelopment";
+		auto dev=OSDynamicCast(OSDictionary,that->getProperty("Development"));
+		auto copy=dev ? OSDictionary::withDictionary(dev) : nullptr;
+		auto num=OSNumber::withNumber(4ULL,32);
+		if (copy && num) {
+			copy->setObject("GraphicsSchedulerSelect",num);
+			that->setProperty("Development",copy);
+			state="Requested";
+		}
+		OSSafeReleaseNULL(num);OSSafeReleaseNULL(copy);
+		IORegistryEntry::getRegistryRoot()->setProperty("WEXXeGuCSched4",state);
+		SYSLOG("igfx","XeGuC sched4: %s",state);
+	}
 	// The current kernel personality uses 0x1080040, rejected by AppleGVA before
 	// AVD_CreateAVDAccelerator. The paired TGL VA donor returns 0x1080080.
 	// Align this registry identity only; keep the real PCI ID and TGL bundle.
@@ -15968,6 +16085,12 @@ bool XE::wrapTGLAcceleratorStart(IOService *that, IOService *provider) {
   }
 	}
 	tglObserveAccelerator(that, 2, false, 0, reinterpret_cast<uintptr_t>(provider));
+	if (xegucActive()) {
+		uint32_t ms=0;
+		while (!__atomic_load_n(&xegucFbStartDone,__ATOMIC_ACQUIRE) && ms<30000) {IOSleep(20);ms+=20;}
+		IORegistryEntry::getRegistryRoot()->setProperty("WEXXeGuCWaitFB",ms,32);
+		SYSLOG("igfx","XeGuC sched4: waited %u ms for FB start (%s)",ms,xegucFbStartDone?"ready":"timeout");
+	}
 	SYSLOG("igfx", "TGL accelerator start entered");
 	bool result = FunctionCast(wrapTGLAcceleratorStart, callbackXE->orgTGLAcceleratorStart)(that, provider);
 	if (result) IORegistryEntry::getRegistryRoot()->setProperty("TGLIOSurfaceCCSAtStart",
@@ -16265,6 +16388,8 @@ void XE::tglObserveAccelerator(IOService *that, uint32_t stage, bool done, uint6
 		IORegistryEntry::getRegistryRoot()->setProperty(key, r, sizeof(r));
 	}
 	SYSLOG("igfx", "TGL accel stage=%u done=%u result=%llx detail=%llx", stage, done, result, detail);
+	if (stage == 4 && done && xegucActive())
+		xegucApplyGtWa(that);
 	if (callbackXE->adlnDetected)
 		IOLog("AlderLakeN native stage=%u done=%u result=%llx detail=%llx\n",stage,done,result,detail);
 }
