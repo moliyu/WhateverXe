@@ -165,5 +165,6 @@
   "-wex-hdmi-scdc": [],
   "-wex-tgl-prefer-3d-blit": [],
   "-wex-tgl-push-diag": [],
-  "-wex-tgl-wake-hpd-filter": []
+  "-wex-tgl-wake-hpd-filter": [],
+  "-wex-tglva-pitch-fix": []
 }
