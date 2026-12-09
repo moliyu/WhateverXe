@@ -166,5 +166,6 @@
   "-wex-tgl-prefer-3d-blit": [],
   "-wex-tgl-push-diag": [],
   "-wex-tgl-wake-hpd-filter": [],
-  "-wex-tglva-pitch-fix": []
+  "-wex-tglva-pitch-fix": [],
+  "-wex-hevc-enc": []
 }
